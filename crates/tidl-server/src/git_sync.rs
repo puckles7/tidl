@@ -17,8 +17,8 @@ pub enum GitError {
     DetectFailed(String),
     #[error("local clone has uncommitted changes; refusing to overwrite them")]
     DirtyWorktree,
-    #[error("local clone has diverged from the remote and cannot be fast-forwarded")]
-    NotFastForward,
+    #[error("filesystem error: {0}")]
+    Io(String),
 }
 
 /// Info needed for git operations on a single source.
@@ -150,40 +150,237 @@ pub fn detect_default_branch(url: &str, pat: &str) -> Result<String, GitError> {
         .to_string())
 }
 
-/// Fast-forward pull: fetch origin + reset HEAD to origin/<branch>.
+/// Fast-forward pull: fetch origin + advance HEAD to it.
+///
+/// When the local clone has commits the remote never accepted — the residue
+/// of a rejected push — replay them on top of the remote tip instead of
+/// giving up. Otherwise the clone stays stuck forever: every pull refuses to
+/// fast-forward, and every later push is rejected in turn.
 pub fn pull_repo(local_path: &Path, branch: &str, pat: &str) -> Result<(), GitError> {
     let repo = git2::Repository::open(local_path)?;
 
-    let pat_owned = pat.to_owned();
-    let mut callbacks = git2::RemoteCallbacks::new();
-    callbacks.credentials(move |_url, _username_from_url, _allowed_types| {
-        git2::Cred::userpass_plaintext("oauth2", &pat_owned)
-    });
-
-    let mut remote = repo.find_remote("origin")?;
-    let mut fo = git2::FetchOptions::new();
-    fo.remote_callbacks(callbacks);
-    remote.fetch(&[branch], Some(&mut fo), None)?;
-
-    let fetch_head = repo.find_reference("FETCH_HEAD")?;
-    let fetch_commit = repo.reference_to_annotated_commit(&fetch_head)?;
+    let Some(remote_tip) = fetch_remote_tip(&repo, branch, pat)? else {
+        return Ok(());
+    };
+    let fetch_commit = repo.find_annotated_commit(remote_tip)?;
 
     let (analysis, _) = repo.merge_analysis(&[&fetch_commit])?;
     if analysis.is_up_to_date() {
         return Ok(());
     }
+    if analysis.is_unborn() {
+        // Cloned while the remote was still empty; its first commit has
+        // since arrived. There is no local history to reconcile.
+        return fast_forward_to(&repo, branch, remote_tip);
+    }
+    if worktree_is_dirty(&repo)? {
+        return Err(GitError::DirtyWorktree);
+    }
     if analysis.is_fast_forward() {
-        if worktree_is_dirty(&repo)? {
-            return Err(GitError::DirtyWorktree);
+        return fast_forward_to(&repo, branch, remote_tip);
+    }
+
+    // Diverged: local commits exist that the remote doesn't have. Rebase them
+    // onto the remote so the clone heals itself.
+    rebase_onto(&repo, remote_tip)
+}
+
+/// Credentials callback shared by every network operation.
+fn auth_callbacks(pat: &str) -> git2::RemoteCallbacks<'static> {
+    let pat_owned = pat.to_owned();
+    let mut callbacks = git2::RemoteCallbacks::new();
+    callbacks.credentials(move |_url, _username_from_url, _allowed_types| {
+        git2::Cred::userpass_plaintext("oauth2", &pat_owned)
+    });
+    callbacks
+}
+
+/// Fetch `branch` from origin and return its tip, or `None` when the remote
+/// doesn't have that branch yet (a freshly created, still-empty repo).
+fn fetch_remote_tip(
+    repo: &git2::Repository,
+    branch: &str,
+    pat: &str,
+) -> Result<Option<git2::Oid>, GitError> {
+    let tracking_ref = format!("refs/remotes/origin/{branch}");
+    let refspec = format!("+refs/heads/{branch}:{tracking_ref}");
+
+    let mut remote = repo.find_remote("origin")?;
+    let mut fo = git2::FetchOptions::new();
+    fo.remote_callbacks(auth_callbacks(pat));
+    match remote.fetch(&[refspec.as_str()], Some(&mut fo), None) {
+        Ok(()) => {}
+        // The remote has no such branch yet — the push below creates it.
+        Err(e) if e.code() == git2::ErrorCode::NotFound => return Ok(None),
+        Err(e) => return Err(e.into()),
+    }
+
+    match repo.find_reference(&tracking_ref) {
+        Ok(r) => Ok(Some(r.peel_to_commit()?.id())),
+        Err(e) if e.code() == git2::ErrorCode::NotFound => Ok(None),
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// Move `branch` (and HEAD) to `target`, leaving the working tree in step.
+///
+/// Uses a safe checkout so a dirty clone is reported, never silently
+/// overwritten. Creating the ref when it doesn't exist yet also covers an
+/// unborn local branch (an empty remote that has since received its first
+/// commit).
+fn fast_forward_to(
+    repo: &git2::Repository,
+    branch: &str,
+    target: git2::Oid,
+) -> Result<(), GitError> {
+    let commit = repo.find_commit(target)?;
+    let mut checkout = git2::build::CheckoutBuilder::new();
+    checkout.safe();
+    repo.checkout_tree(commit.as_object(), Some(&mut checkout))
+        .map_err(|e| {
+            if e.code() == git2::ErrorCode::Conflict {
+                GitError::DirtyWorktree
+            } else {
+                GitError::Git(e)
+            }
+        })?;
+
+    let refname = format!("refs/heads/{branch}");
+    repo.reference(&refname, target, true, "Fast-forward")?;
+    repo.set_head(&refname)?;
+    Ok(())
+}
+
+/// Replay the local commits the remote doesn't have onto `upstream`.
+///
+/// Conflicts are resolved in favour of the replayed (local) commit: every
+/// local commit in a tidl-managed clone was written by tidl itself, so its
+/// content is the app's most recent version of that path. The remote's
+/// version is never lost — it stays reachable in history as an ancestor of
+/// the rebased commit.
+fn rebase_onto(repo: &git2::Repository, upstream: git2::Oid) -> Result<(), GitError> {
+    let sig = repo
+        .signature()
+        .or_else(|_| git2::Signature::now("tidl", "tidl@localhost"))?;
+    let upstream_commit = repo.find_annotated_commit(upstream)?;
+    let mut opts = git2::RebaseOptions::new();
+    let mut rebase = repo.rebase(None, Some(&upstream_commit), None, Some(&mut opts))?;
+
+    let result = apply_rebase(repo, &mut rebase, &sig);
+    match result {
+        Ok(()) => Ok(()),
+        Err(e) => {
+            // Leave the clone exactly as it was before the attempt; a
+            // half-finished rebase would be even harder to recover from.
+            let _ = rebase.abort();
+            Err(e)
         }
-        let refname = format!("refs/heads/{branch}");
-        let mut reference = repo.find_reference(&refname)?;
-        reference.set_target(fetch_commit.id(), "Fast-forward")?;
-        repo.set_head(&refname)?;
-        repo.checkout_head(Some(git2::build::CheckoutBuilder::default().force()))?;
+    }
+}
+
+fn apply_rebase(
+    repo: &git2::Repository,
+    rebase: &mut git2::Rebase<'_>,
+    sig: &git2::Signature<'_>,
+) -> Result<(), GitError> {
+    while rebase.next().transpose()?.is_some() {
+        let conflicts = index_conflict_paths(repo)?;
+        if !conflicts.is_empty() {
+            tracing::warn!(
+                paths = ?conflicts,
+                "git rebase conflict; keeping tidl's committed version of these paths"
+            );
+            resolve_conflicts_in_favour_of_replayed_commit(repo, &conflicts)?;
+        }
+        rebase.commit(None, sig, None)?;
+    }
+    rebase.finish(None)?;
+    Ok(())
+}
+
+fn index_conflict_paths(repo: &git2::Repository) -> Result<Vec<String>, GitError> {
+    let index = repo.index()?;
+    if !index.has_conflicts() {
+        return Ok(Vec::new());
+    }
+    let mut paths = Vec::new();
+    for conflict in index.conflicts()? {
+        let conflict = conflict?;
+        if let Some(entry) = conflict.their.or(conflict.our).or(conflict.ancestor) {
+            paths.push(String::from_utf8_lossy(&entry.path).into_owned());
+        }
+    }
+    paths.sort();
+    paths.dedup();
+    Ok(paths)
+}
+
+/// Resolve every conflicted path to the version from the commit being
+/// replayed (stage 3 during a rebase — the local commit; stage 2 is the
+/// upstream side).
+///
+/// The resolved content is written to the working tree and staged with
+/// `add_path`, which is also what clears the conflict entries for that path
+/// (libgit2 moves them to the resolve-undo extension). Deleting the file
+/// removes the conflict outright.
+fn resolve_conflicts_in_favour_of_replayed_commit(
+    repo: &git2::Repository,
+    paths: &[String],
+) -> Result<(), GitError> {
+    let workdir = repo
+        .workdir()
+        .ok_or_else(|| GitError::Io("repository has no working tree".into()))?
+        .to_path_buf();
+    let mut index = repo.index()?;
+
+    for path in paths {
+        let rel = Path::new(path);
+        let dest = workdir.join(rel);
+        match index.get_path(rel, 3) {
+            Some(entry) => {
+                let blob = repo.find_blob(entry.id)?;
+                if let Some(parent) = dest.parent() {
+                    std::fs::create_dir_all(parent)
+                        .map_err(|e| GitError::Io(format!("{}: {e}", parent.display())))?;
+                }
+                std::fs::write(&dest, blob.content())
+                    .map_err(|e| GitError::Io(format!("{}: {e}", dest.display())))?;
+                index.add_path(rel)?;
+            }
+            None => {
+                let _ = std::fs::remove_file(&dest);
+                let _ = index.remove_path(rel);
+                let _ = index.conflict_remove(rel);
+            }
+        }
+    }
+    index.write()?;
+    Ok(())
+}
+
+/// Make the local branch contain the remote tip before pushing.
+///
+/// A push rejected by the remote leaves a local commit behind that no later
+/// push can ever land: the remote has moved on, so the push is still not a
+/// fast-forward. Fetch first, and rebase the stranded commits onto the remote
+/// tip instead of failing the same way forever.
+fn integrate_before_push(repo: &git2::Repository, branch: &str, pat: &str) -> Result<(), GitError> {
+    let Some(remote_tip) = fetch_remote_tip(repo, branch, pat)? else {
+        return Ok(());
+    };
+    let head = repo.head()?.peel_to_commit()?.id();
+
+    if head == remote_tip || repo.graph_descendant_of(head, remote_tip)? {
+        // The remote tip is already reachable from HEAD — the push is a
+        // fast-forward.
         return Ok(());
     }
-    Err(GitError::NotFastForward)
+    if repo.graph_descendant_of(remote_tip, head)? {
+        // Everything local is already on the remote (e.g. a push accepted
+        // after the connection dropped); just catch up.
+        return fast_forward_to(repo, branch, remote_tip);
+    }
+    rebase_onto(repo, remote_tip)
 }
 
 /// Repo-relative paths with staged, unstaged, or untracked changes.
@@ -310,15 +507,33 @@ pub fn commit_and_push_paths(
     };
     repo.commit(Some("HEAD"), &sig, &sig, &message, &tree, &parents)?;
 
-    // Push.
+    // Push. Fetch and integrate first so a clone whose earlier push was
+    // rejected can recover instead of failing identically forever; retry when
+    // the remote moves in the window between the fetch and the push.
+    const PUSH_ATTEMPTS: usize = 3;
+    let mut last_error = String::from("push failed");
+    for attempt in 0..PUSH_ATTEMPTS {
+        integrate_before_push(&repo, branch, pat)?;
+        match push_branch(&repo, branch, pat) {
+            Ok(()) => return Ok(()),
+            Err(e) => {
+                let retryable = is_non_fast_forward(&e) && attempt + 1 < PUSH_ATTEMPTS;
+                last_error = e.message().to_string();
+                if !retryable {
+                    break;
+                }
+            }
+        }
+    }
+
+    Err(GitError::PushFailed(last_error))
+}
+
+fn push_branch(repo: &git2::Repository, branch: &str, pat: &str) -> Result<(), git2::Error> {
     let mut remote = repo.find_remote("origin")?;
     let refspec = format!("refs/heads/{branch}:refs/heads/{branch}");
     let mut po = git2::PushOptions::new();
-    let mut callbacks = git2::RemoteCallbacks::new();
-    let pat_owned = pat.to_owned();
-    callbacks.credentials(move |_url, _username, _allowed| {
-        git2::Cred::userpass_plaintext("oauth2", &pat_owned)
-    });
+    let mut callbacks = auth_callbacks(pat);
     callbacks.push_update_reference(|refname, status| {
         if let Some(msg) = status {
             return Err(git2::Error::from_str(&format!(
@@ -328,11 +543,17 @@ pub fn commit_and_push_paths(
         Ok(())
     });
     po.remote_callbacks(callbacks);
-    remote
-        .push(&[refspec.as_str()], Some(&mut po))
-        .map_err(|e| GitError::PushFailed(e.message().to_string()))?;
+    remote.push(&[refspec.as_str()], Some(&mut po))
+}
 
-    Ok(())
+fn is_non_fast_forward(err: &git2::Error) -> bool {
+    if err.code() == git2::ErrorCode::NotFastForward {
+        return true;
+    }
+    let message = err.message().to_ascii_lowercase();
+    message.contains("non-fastforwardable")
+        || message.contains("non-fast-forward")
+        || message.contains("not fast-forward")
 }
 
 #[cfg(test)]
@@ -487,6 +708,16 @@ mod tests {
         commit_and_push(&dir.0, "notes.md", "main", "unused").unwrap();
     }
 
+    /// Commit `filename` in its own temporary clone and push it straight to
+    /// the remote — simulates another device/clone editing the repo.
+    fn push_file(remote_url: &str, filename: &str, content: &[u8], message: &str) {
+        let dir = temp_dir("push_file");
+        clone_repo(remote_url, &dir.0, "main", "unused").unwrap();
+        commit_local(&dir.0, filename, content, message);
+        let repo = git2::Repository::open(&dir.0).unwrap();
+        push_branch(&repo, "main", "unused").unwrap();
+    }
+
     #[test]
     fn dirty_paths_reports_changes_but_skips_editor_scratch_files() {
         let remote_dir = temp_dir("remote_dirty_paths");
@@ -513,6 +744,27 @@ mod tests {
     }
 
     #[test]
+    fn pull_repo_fast_forwards_a_clone_of_a_then_empty_remote() {
+        let remote_dir = temp_dir("remote_late_first_commit");
+        let clone_dir = temp_dir("clone_late_first_commit");
+        git2::Repository::init_bare(&remote_dir.0).expect("init bare remote");
+
+        let remote_url = remote_dir.0.to_str().unwrap();
+        clone_repo(remote_url, &clone_dir.0, "main", "unused").expect("clone empty repo");
+
+        // The local branch is still unborn when the remote gains its first
+        // commit, so there is nothing to fast-forward from — the branch ref
+        // has to be created.
+        push_change(remote_url, b"hello\n");
+
+        pull_repo(&clone_dir.0, "main", "unused").expect("nothing local to reconcile");
+        assert_eq!(
+            std::fs::read_to_string(clone_dir.0.join("notes.md")).unwrap(),
+            "hello\n"
+        );
+    }
+
+    #[test]
     fn pull_repo_refuses_to_overwrite_a_dirty_worktree() {
         let remote_dir = temp_dir("remote_dirty");
         let clone_dir = temp_dir("clone_dirty");
@@ -536,9 +788,51 @@ mod tests {
     }
 
     #[test]
-    fn pull_repo_reports_divergence_instead_of_silently_doing_nothing() {
-        let remote_dir = temp_dir("remote_diverge");
-        let clone_dir = temp_dir("clone_diverge");
+    fn pull_repo_rebases_stranded_local_commits_onto_the_remote() {
+        let remote_dir = temp_dir("remote_rebase");
+        let clone_dir = temp_dir("clone_rebase");
+        let remote_repo = git2::Repository::init_bare(&remote_dir.0).expect("init bare remote");
+        seed_commit(
+            &remote_repo,
+            "refs/heads/main",
+            "notes.md",
+            b"one\n",
+            "seed",
+        );
+        remote_repo.set_head("refs/heads/main").unwrap();
+
+        let remote_url = remote_dir.0.to_str().unwrap();
+        clone_repo(remote_url, &clone_dir.0, "main", "unused").expect("clone");
+        // A commit that never reached the remote — the residue of a rejected
+        // push. The remote then moves on independently.
+        commit_local(&clone_dir.0, "local.md", b"local\n", "local change");
+        push_file(remote_url, "notes.md", b"two\n", "remote change");
+
+        pull_repo(&clone_dir.0, "main", "unused")
+            .expect("a diverged clone should heal by rebasing its stranded commits");
+
+        assert_eq!(
+            std::fs::read_to_string(clone_dir.0.join("notes.md")).unwrap(),
+            "two\n",
+            "the remote's change must be present after the rebase"
+        );
+        assert_eq!(
+            std::fs::read_to_string(clone_dir.0.join("local.md")).unwrap(),
+            "local\n",
+            "the stranded local change must survive the rebase"
+        );
+
+        let repo = git2::Repository::open(&clone_dir.0).unwrap();
+        assert_eq!(repo.state(), git2::RepositoryState::Clean);
+        let head = repo.head().unwrap().peel_to_commit().unwrap();
+        assert_eq!(head.message(), Some("local change"));
+        assert_eq!(head.parent(0).unwrap().message(), Some("remote change"));
+    }
+
+    #[test]
+    fn pull_repo_resolves_a_conflict_in_favour_of_the_stranded_local_commit() {
+        let remote_dir = temp_dir("remote_rebase_conflict");
+        let clone_dir = temp_dir("clone_rebase_conflict");
         let remote_repo = git2::Repository::init_bare(&remote_dir.0).expect("init bare remote");
         seed_commit(
             &remote_repo,
@@ -552,10 +846,127 @@ mod tests {
         let remote_url = remote_dir.0.to_str().unwrap();
         clone_repo(remote_url, &clone_dir.0, "main", "unused").expect("clone");
         commit_local(&clone_dir.0, "notes.md", b"local\n", "local change");
-        push_change(remote_url, b"remote\n");
+        push_file(remote_url, "notes.md", b"remote\n", "remote change");
 
-        let err = pull_repo(&clone_dir.0, "main", "unused").unwrap_err();
-        assert!(matches!(err, GitError::NotFastForward), "got {err:?}");
+        pull_repo(&clone_dir.0, "main", "unused")
+            .expect("the clone must not stay stuck on a conflict");
+
+        assert_eq!(
+            std::fs::read_to_string(clone_dir.0.join("notes.md")).unwrap(),
+            "local\n",
+            "tidl's own commit wins the conflict"
+        );
+        let repo = git2::Repository::open(&clone_dir.0).unwrap();
+        assert_eq!(repo.state(), git2::RepositoryState::Clean);
+        let head = repo.head().unwrap().peel_to_commit().unwrap();
+        assert_eq!(head.message(), Some("local change"));
+        assert_eq!(
+            head.parent(0).unwrap().message(),
+            Some("remote change"),
+            "the remote's version stays reachable in history"
+        );
+    }
+
+    /// The bug this guards: tidl's clone commits an edit, the push is
+    /// rejected because another device pushed first, and from then on every
+    /// push fails with "cannot push non-fastforwardable reference" — the
+    /// clone can never unfuck itself. commit_and_push must fetch, move the
+    /// commit onto the remote tip, and land it.
+    #[test]
+    fn commit_and_push_recovers_when_the_remote_moved_first() {
+        let remote_dir = temp_dir("remote_push_recover");
+        let clone_dir = temp_dir("clone_push_recover");
+        let remote_repo = git2::Repository::init_bare(&remote_dir.0).expect("init bare remote");
+        seed_commit(
+            &remote_repo,
+            "refs/heads/main",
+            "notes.md",
+            b"one\n",
+            "seed",
+        );
+        remote_repo.set_head("refs/heads/main").unwrap();
+
+        let remote_url = remote_dir.0.to_str().unwrap();
+        clone_repo(remote_url, &clone_dir.0, "main", "unused").expect("clone");
+        push_file(remote_url, "notes.md", b"remote\n", "remote change");
+
+        // The in-app edit happens against the stale clone and would
+        // previously conflict with the remote's change.
+        std::fs::write(clone_dir.0.join("notes.md"), b"local\n").unwrap();
+        commit_and_push(&clone_dir.0, "notes.md", "main", "unused")
+            .expect("push must heal by rebasing onto the remote tip");
+
+        let tip = remote_repo
+            .find_reference("refs/heads/main")
+            .unwrap()
+            .peel_to_commit()
+            .unwrap();
+        assert_eq!(tip.message(), Some("tidl: edit notes.md"));
+        assert_eq!(
+            tip.tree()
+                .unwrap()
+                .get_name("notes.md")
+                .unwrap()
+                .to_object(&remote_repo)
+                .unwrap()
+                .peel_to_blob()
+                .unwrap()
+                .content(),
+            b"local\n"
+        );
+        assert_eq!(tip.parent(0).unwrap().message(), Some("remote change"));
+    }
+
+    #[test]
+    fn commit_and_push_heals_a_clone_with_a_stranded_commit() {
+        let remote_dir = temp_dir("remote_stranded");
+        let clone_dir = temp_dir("clone_stranded");
+        let remote_repo = git2::Repository::init_bare(&remote_dir.0).expect("init bare remote");
+        seed_commit(
+            &remote_repo,
+            "refs/heads/main",
+            "notes.md",
+            b"one\n",
+            "seed",
+        );
+        remote_repo.set_head("refs/heads/main").unwrap();
+
+        let remote_url = remote_dir.0.to_str().unwrap();
+        clone_repo(remote_url, &clone_dir.0, "main", "unused").expect("clone");
+        push_file(remote_url, "notes.md", b"remote\n", "remote change");
+        // Stranded commit: committed locally, never pushed.
+        commit_local(&clone_dir.0, "stranded.md", b"stranded\n", "tidl: stranded");
+
+        std::fs::write(clone_dir.0.join("fresh.md"), b"fresh\n").unwrap();
+        commit_and_push(&clone_dir.0, "fresh.md", "main", "unused")
+            .expect("a later push must rebase the stranded commit instead of failing forever");
+
+        let tip = remote_repo
+            .find_reference("refs/heads/main")
+            .unwrap()
+            .peel_to_commit()
+            .unwrap();
+        assert_eq!(tip.message(), Some("tidl: edit fresh.md"));
+        let stranded = tip.parent(0).unwrap();
+        assert_eq!(stranded.message(), Some("tidl: stranded"));
+        assert_eq!(stranded.parent(0).unwrap().message(), Some("remote change"));
+
+        for name in ["notes.md", "stranded.md", "fresh.md"] {
+            let tree = tip.tree().unwrap();
+            let entry = tree
+                .get_name(name)
+                .unwrap_or_else(|| panic!("{name} must be on the remote"));
+            let object = entry.to_object(&remote_repo).unwrap();
+            let blob = object.peel_to_blob().unwrap();
+            assert_eq!(
+                blob.content(),
+                match name {
+                    "notes.md" => &b"remote\n"[..],
+                    "stranded.md" => &b"stranded\n"[..],
+                    _ => &b"fresh\n"[..],
+                }
+            );
+        }
     }
 
     #[test]

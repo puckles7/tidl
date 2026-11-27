@@ -23,6 +23,15 @@ documented in [`docs/releasing.md`](docs/releasing.md).
   `.br`/`.gz` siblings in release builds, so the WASM bundle downloads much
   faster on slow connections. (#165)
 
+### Fixed
+
+- Git-backed markdown sources recover from a rejected push on their own. tidl
+  now fetches the remote before pushing and rebases any commits stranded by an
+  earlier rejection (or by an edit made in another clone) onto the remote tip,
+  instead of failing every later edit with "cannot push non-fastforwardable
+  reference". Conflicts keep tidl's version of the edited file, with the remote
+  version still reachable in history. (#169)
+
 ## [0.2.0] - 2026-11-06
 
 ### Added

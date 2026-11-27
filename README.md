@@ -234,7 +234,7 @@ A tag can sit anywhere on a line: on its own (rendered as a block-level chip, so
 Markdown sources are configured from the **Settings → Markdown Sources** page in the web UI. Currently supported:
 
 - **Local filesystem** — Watch a local directory (optionally recursive); the path can be typed directly or chosen with the built-in server-side folder browser
-- **Git repository** — Clone and watch a remote git repo; authenticate with a personal access token stored encrypted at rest
+- **Git repository** — Clone and watch a remote git repo; authenticate with a personal access token stored encrypted at rest. Edits made in tidl are committed and pushed; if the remote has moved on (an edit from your own clone, or an earlier push that was rejected), tidl rebases its pending commits onto the remote tip before pushing, so the managed clone never gets stuck on a non-fast-forward push.
 
 ## Mobile Setup
 
