@@ -29,6 +29,10 @@ documented in [`docs/releasing.md`](docs/releasing.md).
 
 ### Fixed
 
+- Calendar event titles keep the time on the first line whenever it fits there,
+  even after the event is made taller; it only moves to a second line when the
+  title and time genuinely do not fit on one line. Nested overlapping events now
+  also account for a wrapped time line, so they never paint over it. (#4)
 - Git-backed markdown sources recover from a rejected push on their own. tidl
   now fetches the remote before pushing and rebases any commits stranded by an
   earlier rejection (or by an edit made in another clone) onto the remote tip,

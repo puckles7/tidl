@@ -1213,16 +1213,35 @@ html.dark .fs-list-item:not(:last-child) {
     z-index: 2;
 }
 
-/* Wraps summary + time; the resize handle overlays this rather than sharing flex space */
+/* Wraps the title + time line; the resize handle overlays this rather than
+   sharing flex space */
 .week-event-content {
     flex: 1 1 auto;
     min-height: 0;
     overflow: hidden;
 }
 
-/* Always a single line — never wraps, so it can never lose letters mid-word
-   the way `word-break: break-word` did. Ellipsis is the only degradation. */
+/* Title and time share a line whenever they fit. If the combined text is wider
+   than the block, the time drops onto a second line instead of being
+   ellipsized away. This is deliberately independent of block height: making an
+   event taller must not push the time down while it still fits beside the
+   title. (Whether a wrapped time exists is measured back into the overlap
+   layout, so a nested event clears the whole two-line text band.) */
 .week-event-summary {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: baseline;
+    column-gap: 0.3em;
+    overflow: hidden;
+    line-height: 1.3;
+}
+
+/* The title never wraps or breaks mid-word: it shrinks with an ellipsis when
+   the line is full. min-width:0 lets it shrink below its content width while
+   the non-shrinking time keeps its place. */
+.week-event-title {
+    flex: 0 1 auto;
+    min-width: 0;
     font-weight: 600;
     white-space: nowrap;
     overflow: hidden;
@@ -1230,41 +1249,20 @@ html.dark .fs-list-item:not(:last-child) {
     line-height: 1.3;
 }
 
-/* line-height must be set explicitly (not inherited from body's 1.5) — at
-   1.5 the two-line title+time content needs ~2px more height than the
-   max-height:33px fold threshold below assumes, leaving near-zero margin
-   before the bottom pixels of the time text get clipped by overflow:hidden. */
+/* Time is one unbreakable chunk after the title: it trails the title when both
+   fit on the first line, otherwise it starts the second flex line. */
 .week-event-time {
+    flex: 0 0 auto;
     font-size: 0.7rem;
     line-height: 1.3;
     opacity: 0.85;
     white-space: nowrap;
-    overflow: hidden;
-    text-overflow: ellipsis;
 }
 
-/* Time folded onto the title line for short events — sits inside the (bold)
-   summary, so weight/size must be reset explicitly rather than inherited. */
-.week-event-time-inline {
-    display: none;
-    font-weight: 400;
-    font-size: 0.7rem;
-    opacity: 0.85;
-    white-space: nowrap;
-}
-
-/* Hidden by default; a container query below switches it on for blocks too
-   short to fit title + time as separate lines. Width is not a factor here:
-   .week-event-summary already applies nowrap+ellipsis to the combined
-   "title, time" text, and since the time comes after the title in the DOM,
-   the browser's end-of-line ellipsis drops the time before ever touching
-   the title — the same degradation a dedicated width check would give,
-   without a magic-number threshold that can hide the time in boxes that
-   actually have room for it (e.g. "02:00–02:30" only needs ~62px, but the
-   previous max-width:90px content-box cutoff hid it below ~101px border-box). */
+/* A block too short for two lines never wraps: keep the time beside the title
+   and let the title ellipsize, instead of clipping half of a wrapped line. */
 @container week-event (max-height: 33px) {
-    .week-event-time { display: none; }
-    .week-event-time-inline { display: inline; }
+    .week-event-summary { flex-wrap: nowrap; }
 }
 
 /* ── All-day banner ─────────────────────────────────────────────────────── */

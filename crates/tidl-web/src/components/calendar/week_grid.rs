@@ -7,11 +7,12 @@ use super::date_helpers::{
     mins_to_hhmm, month_label, parse_dt, short_time, snap15, snap30, to_input_dt, week_monday_of,
     weekday_idx, weekday_of_first, MONTH_SHORT, WEEKDAY_SHORT,
 };
-use super::layout::{compute_allday_layout, compute_layout};
+use super::layout::{compute_allday_layout, compute_layout_with_text_bands};
 use super::CalMode;
 use crate::api::{delete_event, update_event_times, Event};
 use crate::components::settings::UserPrefsCtx;
 use leptos::prelude::*;
+use std::collections::HashMap;
 
 // ── Drag state ────────────────────────────────────────────────────────────────
 
@@ -294,6 +295,8 @@ pub fn WeekGrid(
 
     // NodeRef on the scroll container — used to read scrollTop and bounding rect.
     let scroll_ref: NodeRef<leptos::html::Div> = NodeRef::new();
+    // NodeRef on the time grid, used to measure each event card's text band.
+    let grid_ref: NodeRef<leptos::html::Div> = NodeRef::new();
 
     // Ticks every 60s so the current-time indicator line advances without
     // needing any other state to change — same pattern as Focus's `now_tick`.
@@ -348,6 +351,91 @@ pub fn WeekGrid(
             }
         }
     });
+
+    // ── Title/time text-band measurement ─────────────────────────────────────
+    // `compute_layout_with_text_bands` decides whether an overlapping event may
+    // be drawn nested over the block above it by checking that the later start
+    // clears that block's text. The text is one line when the time fits beside
+    // the title and two when it wraps beneath it, so a fixed one-line threshold
+    // would let a nested block cover the wrapped time. Measure each rendered
+    // summary's height and feed it back into the layout memo. Empty during SSR
+    // (the one-line default is used); hydration corrects it on the first frame.
+    let measured_bands: RwSignal<HashMap<String, f64>> = RwSignal::new(HashMap::new());
+
+    #[cfg(feature = "hydrate")]
+    {
+        use leptos::wasm_bindgen::prelude::Closure;
+        use leptos::wasm_bindgen::JsCast;
+
+        // rAF id of the pending pass, so rapid signal changes coalesce into one
+        // post-paint measurement.
+        let measure_raf: RwSignal<Option<i32>> = RwSignal::new(None);
+        let schedule_measure = move || {
+            let measure = move || {
+                let Some(grid) = grid_ref.get_untracked() else {
+                    return;
+                };
+                let grid: &web_sys::Element = grid.unchecked_ref();
+                let mut next: HashMap<String, f64> = HashMap::new();
+                if let Ok(nodes) = grid.query_selector_all(".week-event") {
+                    for i in 0..nodes.length() {
+                        let Some(node) = nodes.item(i) else { continue };
+                        let Ok(node) = node.dyn_into::<web_sys::Element>() else {
+                            continue;
+                        };
+                        let Some(uid) = node.get_attribute("data-event-uid") else {
+                            continue;
+                        };
+                        let Ok(Some(summary)) = node.query_selector(".week-event-summary") else {
+                            continue;
+                        };
+                        let summary: &web_sys::Element = summary.unchecked_ref();
+                        let h = summary.get_bounding_client_rect().height();
+                        if h > 0.0 {
+                            // Whole pixels: sub-pixel jitter must not keep the
+                            // measure → layout → measure loop alive.
+                            next.insert(uid, h.round());
+                        }
+                    }
+                }
+                if next != measured_bands.get_untracked() {
+                    measured_bands.set(next);
+                }
+            };
+            let closure = Closure::once(measure);
+            if let Some(win) = leptos::web_sys::window() {
+                if let Some(stale) = measure_raf.get_untracked() {
+                    let _ = win.cancel_animation_frame(stale);
+                }
+                if let Ok(id) = win.request_animation_frame(closure.as_ref().unchecked_ref()) {
+                    measure_raf.set(Some(id));
+                }
+            }
+            closure.forget();
+        };
+
+        // Re-measure after anything that can move an event or change its width:
+        // new events, a zoom change, or a band update that itself changed the
+        // layout. The equality check above stops the loop once heights settle.
+        Effect::new(move |_| {
+            let _ = events.get();
+            let _ = hour_h.get();
+            let _ = measured_bands.get();
+            schedule_measure();
+        });
+
+        // Column widths also change with the viewport, which can flip a title +
+        // time from one line to two without any signal changing.
+        let handle = window_event_listener(leptos::ev::resize, move |_| schedule_measure());
+        on_cleanup(move || {
+            handle.remove();
+            if let Some(id) = measure_raf.get_untracked() {
+                if let Some(win) = leptos::web_sys::window() {
+                    let _ = win.cancel_animation_frame(id);
+                }
+            }
+        });
+    }
 
     // Keeps the time currently at the viewport top fixed while the scale
     // changes, so zooming doesn't fling the user to a different part of the
@@ -763,6 +851,7 @@ pub fn WeekGrid(
             >
                 <div
                     class="week-grid"
+                    node_ref=grid_ref
                     style=move || {
                         let n = week_days().len();
                         format!("grid-template-columns: 3rem repeat({n}, 1fr)")
@@ -834,7 +923,8 @@ pub fn WeekGrid(
                                         .then(a.end.cmp(&b.end))
                                         .then(a.id.cmp(&b.id))
                                 });
-                                let layout = compute_layout(&evs, hour_h.get());
+                                let layout =
+                                    compute_layout_with_text_bands(&evs, hour_h.get(), &measured_bands.get());
                                 let result = evs.into_iter().zip(layout)
                                     .map(|(e, (sl, sw))| (e.id.clone(), sl, sw))
                                     .collect();
@@ -888,12 +978,11 @@ pub fn WeekGrid(
                             let is_dragging  = move || drag.get().as_ref().is_some_and(|ds| ds.uid == uid_drag);
                             let is_dragging2 = move || drag.get().as_ref().is_some_and(|ds| ds.uid == uid_drag2);
 
-                            // Whether the time is folded onto the title line or shown on its
-                            // own line beneath is a CSS container-query decision (see
-                            // .week-event-time / .week-event-time-inline in style.css) driven by
-                            // the event block's actual rendered size, not its duration — a block
-                            // can end up short or narrow regardless of how long the event runs
-                            // (zoomed-out grid, overlapping-event columns, live resize).
+                            // The time sits beside the title whenever the two fit
+                            // on one line; only when they don't does the flex
+                            // layout in style.css wrap it onto a second line.
+                            // That is independent of the block's height, so a
+                            // taller event no longer pushes the time down.
                             let event_time_text = Signal::derive(move || -> String {
                                 let fmt = time_fmt();
                                 if let Some(ds) = drag.get() {
@@ -1004,10 +1093,9 @@ pub fn WeekGrid(
                                 >
                                     <div class="week-event-content">
                                         <div class="week-event-summary">
-                                            {move || ev.get().map(|e| e.summary).unwrap_or_default()}
-                                            <span class="week-event-time-inline">", "{move || event_time_text.get()}</span>
+                                            <span class="week-event-title">{move || ev.get().map(|e| e.summary).unwrap_or_default()}</span>
+                                            <span class="week-event-time">{move || event_time_text.get()}</span>
                                         </div>
-                                        <div class="week-event-time">{move || event_time_text.get()}</div>
                                     </div>
 
                                     // Resize handle

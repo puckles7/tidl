@@ -2,6 +2,7 @@
 
 use super::date_helpers::{days_in_month, parse_dt, weekday_of_first, ymd_to_jdn};
 use crate::api::Event;
+use std::collections::HashMap;
 
 pub struct AllDaySlot {
     pub row: usize,
@@ -125,12 +126,35 @@ pub fn compute_allday_layout(events: &[Event], week_days: &[(i32, u32, u32)]) ->
 /// later block starts inside the earlier block's title band, indenting it would
 /// paint over that title, so the two must split the width instead.
 const TITLE_BAND_PX: f64 = 20.0;
+/// Extra allowance for the block's top padding when a measured text band is
+/// used. `TITLE_BAND_PX` already folds that in; a measured summary height does
+/// not, so add it back before comparing against a start-time gap.
+const TEXT_BAND_PADDING_PX: f64 = 2.0;
 /// Preferred horizontal indent (percent of the day column) added per nesting
 /// level.
 const INDENT_STEP_PCT: f64 = 6.0;
 /// Never shrink a nesting level below this share of the column width; the
 /// indent step is reduced for very deep stacks to honour it.
 const MIN_LEVEL_WIDTH_PCT: f64 = 35.0;
+
+/// Convenience wrapper for callers with no measured text bands: behaves as if
+/// every event's text is a single title line. Production code always has a
+/// (possibly empty) measured map, so this is test-only.
+#[cfg(test)]
+pub fn compute_layout(events: &[Event], px_per_hour: f64) -> Vec<(f64, f64)> {
+    compute_layout_with_text_bands(events, px_per_hour, &HashMap::new())
+}
+
+/// The vertical band (px, from the event's top) that holds its text. Prefer a
+/// measured summary height (which grows to two lines when the time wraps below
+/// the title), falling back to the one-line default. A nested block must start
+/// below this band so it never paints over the earlier event's time.
+fn text_band_px(event: &Event, measured: &HashMap<String, f64>) -> f64 {
+    measured
+        .get(&event.id)
+        .map(|&h| (h + TEXT_BAND_PADDING_PX).max(TITLE_BAND_PX))
+        .unwrap_or(TITLE_BAND_PX)
+}
 
 /// For each timed event in `events` (already filtered to one day), return
 /// `(left_pct, width_pct)` — the horizontal slot within the column.
@@ -144,9 +168,18 @@ const MIN_LEVEL_WIDTH_PCT: f64 = 35.0;
 /// rather than shrinking every card to `100 / N` percent.
 ///
 /// `px_per_hour` is the current grid scale (CSS `--hour-h`). It is used only to
-/// turn the fixed pixel height of a title line into a start-time threshold, so
-/// the "same time → side by side" rule holds at every zoom level.
-pub fn compute_layout(events: &[Event], px_per_hour: f64) -> Vec<(f64, f64)> {
+/// turn the pixel height of the earlier event's text band into a start-time
+/// threshold, so the "same time → side by side" rule holds at every zoom level.
+///
+/// `measured_text_bands` maps an event ID to the rendered height of its title +
+/// time text (see `text_band_px`). When present for an event, its band replaces
+/// the one-line default, so a wrapped time line is protected from a nested
+/// block the same way the title is.
+pub fn compute_layout_with_text_bands(
+    events: &[Event],
+    px_per_hour: f64,
+    measured_text_bands: &HashMap<String, f64>,
+) -> Vec<(f64, f64)> {
     let n = events.len();
     if n == 0 {
         return vec![];
@@ -171,12 +204,15 @@ pub fn compute_layout(events: &[Event], px_per_hour: f64) -> Vec<(f64, f64)> {
 
     // Group events that must share the horizontal band: each new event joins
     // the previous group only when it still overlaps that group (so there is
-    // something underneath to nest over) *and* starts within one title-line
-    // height of the group's latest start (so its title would collide with the
-    // previous block's title if drawn nested instead).
+    // something underneath to nest over) *and* starts within the group's
+    // latest text band (so a nested block would not paint over the text above
+    // it, including a time that wrapped onto a second line).
     struct Group {
         members: Vec<usize>,
         last_start: i32,
+        /// Height of the most recently added member's text (title, plus the
+        /// time when it has wrapped onto a second line).
+        last_text_band: f64,
         max_end: i32,
     }
     let mut groups: Vec<Group> = Vec::new();
@@ -185,9 +221,10 @@ pub fn compute_layout(events: &[Event], px_per_hour: f64) -> Vec<(f64, f64)> {
         let end = e_m(&events[i]);
         if let Some(g) = groups.last_mut() {
             let gap_px = (start - g.last_start) as f64 / 60.0 * px_per_hour.max(0.0);
-            if g.max_end > start && gap_px < TITLE_BAND_PX {
+            if g.max_end > start && gap_px < g.last_text_band {
                 g.members.push(i);
                 g.last_start = start;
+                g.last_text_band = text_band_px(&events[i], measured_text_bands);
                 g.max_end = g.max_end.max(end);
                 continue;
             }
@@ -195,6 +232,7 @@ pub fn compute_layout(events: &[Event], px_per_hour: f64) -> Vec<(f64, f64)> {
         groups.push(Group {
             members: vec![i],
             last_start: start,
+            last_text_band: text_band_px(&events[i], measured_text_bands),
             max_end: end,
         });
     }
@@ -733,6 +771,37 @@ mod tests {
         let slots = compute_layout(&[a, b], 60.0);
         assert!(approx(slots[0].0, 0.0) && approx(slots[0].1, 50.0));
         assert!(approx(slots[1].0, 50.0) && approx(slots[1].1, 50.0));
+    }
+
+    #[test]
+    fn wrapped_time_band_forces_split_instead_of_nesting() {
+        // Same 30 px stagger that normally nests, but A's rendered text is now
+        // two lines tall because its time wrapped beneath the title. B must
+        // sit beside A rather than paint over that second (time) line.
+        let mut a = make_event("2025-04-15 09:00", "2025-04-15 10:00", false);
+        a.id = "a".into();
+        let mut b = make_event("2025-04-15 09:30", "2025-04-15 10:30", false);
+        b.id = "b".into();
+        let mut bands = HashMap::new();
+        bands.insert(a.id.clone(), 32.0);
+        let slots = compute_layout_with_text_bands(&[a, b], 60.0, &bands);
+        assert!(approx(slots[0].0, 0.0) && approx(slots[0].1, 50.0));
+        assert!(approx(slots[1].0, 50.0) && approx(slots[1].1, 50.0));
+    }
+
+    #[test]
+    fn single_line_measured_band_still_nests_staggered_overlap() {
+        // A one-line measured band must not disturb the existing nesting rule.
+        let mut a = make_event("2025-04-15 09:00", "2025-04-15 10:00", false);
+        a.id = "a".into();
+        let mut b = make_event("2025-04-15 09:30", "2025-04-15 10:30", false);
+        b.id = "b".into();
+        let mut bands = HashMap::new();
+        bands.insert(a.id.clone(), 16.0);
+        let slots = compute_layout_with_text_bands(&[a, b], 60.0, &bands);
+        assert!(approx(slots[0].0, 0.0) && approx(slots[0].1, 100.0));
+        assert!(approx(slots[1].0, INDENT_STEP_PCT));
+        assert!(approx(slots[1].1, 100.0 - INDENT_STEP_PCT));
     }
 
     #[test]
