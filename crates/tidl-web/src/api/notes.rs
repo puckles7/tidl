@@ -485,6 +485,16 @@ pub async fn delete_note_collection(id: i64) -> Result<(), ServerFnError> {
             bump_calendar_sync_token(&mut tx, &username, &cal, &uid, "deleted").await?;
         }
 
+        sqlx::query(
+            "DELETE FROM done_moves \
+             WHERE username = ? AND origin = 'note' AND origin_scope_id = ?",
+        )
+        .bind(&username)
+        .bind(id.to_string())
+        .execute(&mut *tx)
+        .await
+        .map_err(|e: sqlx::Error| ServerFnError::new(e.to_string()))?;
+
         sqlx::query("DELETE FROM note_collections WHERE id = ?")
             .bind(id)
             .execute(&mut *tx)
@@ -1745,6 +1755,18 @@ pub(crate) async fn delete_note_inner(
     for (cal, uid) in affected {
         bump_calendar_sync_token(&mut tx, username, &cal, &uid, "deleted").await?;
     }
+
+    // A moved item's origin is this note; forget the re-open locator now that
+    // it can never be restored (the Done-file line stays as history).
+    sqlx::query(
+        "DELETE FROM done_moves \
+         WHERE username = ? AND origin = 'note' AND origin_note_id = ?",
+    )
+    .bind(username)
+    .bind(id)
+    .execute(&mut *tx)
+    .await
+    .map_err(|e: sqlx::Error| ServerFnError::new(e.to_string()))?;
 
     sqlx::query("DELETE FROM notes WHERE id = ?")
         .bind(id)

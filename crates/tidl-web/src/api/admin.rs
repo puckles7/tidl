@@ -517,6 +517,7 @@ async fn delete_user_tx(pool: &sqlx::SqlitePool, username: &str) -> Result<(), S
         "DELETE FROM done_items WHERE username = ?",
         "DELETE FROM done_scopes WHERE username = ?",
         "DELETE FROM done_settings WHERE username = ?",
+        "DELETE FROM done_moves WHERE username = ?",
     ] {
         sqlx::query(sql)
             .bind(username)

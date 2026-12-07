@@ -2100,6 +2100,34 @@ pub async fn delete_markdown_source(source_id: i64) -> Result<(), ServerFnError>
         if affected == 0 {
             return Err(ServerFnError::new("Source not found"));
         }
+
+        // Drop Done-file mappings into this source, plus any move records that
+        // pointed at it either as target or origin (backlog #170) — they can no
+        // longer be re-opened.
+        sqlx::query("DELETE FROM done_moves WHERE username = ? AND target_source_id = ?")
+            .bind(&username)
+            .bind(source_id)
+            .execute(&pool)
+            .await
+            .map_err(|e: sqlx::Error| ServerFnError::new(e.to_string()))?;
+        sqlx::query(
+            "DELETE FROM done_moves \
+             WHERE username = ? AND origin = 'markdown' AND origin_scope_id = ?",
+        )
+        .bind(&username)
+        .bind(source_id.to_string())
+        .execute(&pool)
+        .await
+        .map_err(|e: sqlx::Error| ServerFnError::new(e.to_string()))?;
+        sqlx::query(
+            "UPDATE done_scopes SET move_to_source_id = NULL \
+             WHERE username = ? AND move_to_source_id = ?",
+        )
+        .bind(&username)
+        .bind(source_id)
+        .execute(&pool)
+        .await
+        .map_err(|e: sqlx::Error| ServerFnError::new(e.to_string()))?;
         return Ok(());
     }
     #[allow(unreachable_code)]

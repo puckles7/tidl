@@ -16,6 +16,8 @@ mod calendars;
 mod consolidate;
 mod contacts;
 pub(crate) mod done;
+#[cfg(feature = "ssr")]
+pub(crate) mod done_move;
 mod events;
 mod files;
 mod focus;

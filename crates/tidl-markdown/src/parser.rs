@@ -262,6 +262,45 @@ pub fn mark_tag_done_at(line: &str, completed: NaiveDate, ordinal: usize) -> Str
     out
 }
 
+/// The `ordinal`-th active task/await tag on `line` (0-based, in source
+/// order), exactly as written — including a legacy `#todo`/`#pending` alias.
+/// `None` when no active tag sits at that ordinal. Used by the Done-file move
+/// (backlog #170) to keep the tag it has to restore.
+pub fn active_tag_at(line: &str, ordinal: usize) -> Option<String> {
+    scan_line_tags(line)
+        .into_iter()
+        .find(|t| t.active_ord == Some(ordinal))
+        .map(|t| line[t.start..t.end].to_string())
+}
+
+/// The rich `#done` replacement [`mark_tag_done_at`] would write for the
+/// `ordinal`-th active tag on `line`, without rewriting the line. Used by the
+/// Done-file move (backlog #170) to build the log entry.
+pub fn done_tag_at(line: &str, completed: NaiveDate, ordinal: usize) -> Option<String> {
+    let completed = completed.format("%Y-%m-%d").to_string();
+    for (seen, caps) in ANY_ACTIVE_TAG_RE.captures_iter(line).enumerate() {
+        if seen != ordinal {
+            continue;
+        }
+        let slug = caps.get(4)?.as_str();
+        return Some(if let Some(p) = caps.get(1) {
+            format!("#done/{completed}/p{}/{slug}", p.as_str())
+        } else if let Some(d) = caps.get(2) {
+            format!("#done/{completed}/t{}/{slug}", d.as_str())
+        } else {
+            format!("#done/{completed}/{}/{slug}", caps.get(3)?.as_str())
+        });
+    }
+    None
+}
+
+/// True when `line` contains any active task/await tag. Used when building a
+/// Done-file log line so a second task on the same line is not copied into the
+/// Done file as an open task (backlog #170).
+pub fn contains_active_tag(line: &str) -> bool {
+    ANY_ACTIVE_TAG_RE.is_match(line)
+}
+
 /// Reverses [`mark_tag_done`]: rewrites the first **rich** `#done` record in
 /// `line` back to the active tag it was completed from (backlog #117).
 /// Returns `None` when there is nothing re-openable — a line with no done tag,
@@ -2055,6 +2094,33 @@ mod tests {
             mark_tag_done("#task/p0/one #task/p1/two", c),
             "#done/2026-10-02/p0/one #task/p1/two"
         );
+    }
+
+    #[test]
+    fn test_active_and_done_tag_at_pick_the_nth_form() {
+        let c = NaiveDate::from_ymd_opt(2026, 10, 2).unwrap();
+        let line = "- #task/p0/one and #await/2025-01-15/two";
+        assert_eq!(active_tag_at(line, 0).as_deref(), Some("#task/p0/one"));
+        assert_eq!(
+            active_tag_at(line, 1).as_deref(),
+            Some("#await/2025-01-15/two")
+        );
+        assert_eq!(active_tag_at(line, 2), None);
+        assert_eq!(
+            done_tag_at(line, c, 0).as_deref(),
+            Some("#done/2026-10-02/p0/one")
+        );
+        assert_eq!(
+            done_tag_at(line, c, 1).as_deref(),
+            Some("#done/2026-10-02/2025-01-15/two")
+        );
+        assert_eq!(done_tag_at(line, c, 2), None);
+        assert_eq!(active_tag_at("#done/2026-10-02/p0/one", 0), None);
+        assert!(contains_active_tag(
+            "- #task/p1/one and #await/2025-01-15/two"
+        ));
+        assert!(!contains_active_tag("- #done/2026-10-02/p1/one"));
+        assert!(!contains_active_tag("just prose"));
     }
 
     #[test]

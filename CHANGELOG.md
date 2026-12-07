@@ -12,6 +12,15 @@ documented in [`docs/releasing.md`](docs/releasing.md).
 
 ## [Unreleased]
 
+### Added
+
+- Settings → Done can now map markdown sources and note collections to a
+  dedicated Done file (default `Done.md`) in any connected markdown repository.
+  Completing a mapped item strips its `#task`/`#await` tag from the origin and
+  appends a readable `- [x] … #done/…` line to the Done file instead; re-opening
+  it restores the tag/token at its original file or note and removes the log
+  line. Calendar tasks are unaffected. (#170)
+
 ### Changed
 
 - Overlapping timed events in the day/week grid now nest with a small indent

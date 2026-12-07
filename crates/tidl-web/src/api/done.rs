@@ -722,6 +722,8 @@ pub async fn list_done_scopes() -> Result<Vec<DoneScope>, ServerFnError> {
                 auto_archive: false,
                 keep_newest: None,
                 older_than_days: None,
+                move_to_source_id: None,
+                move_to_file: crate::types::default_done_file(),
             });
         }
 
@@ -746,6 +748,8 @@ pub async fn list_done_scopes() -> Result<Vec<DoneScope>, ServerFnError> {
                 auto_archive: false,
                 keep_newest: None,
                 older_than_days: None,
+                move_to_source_id: None,
+                move_to_file: crate::types::default_done_file(),
             });
         }
 
@@ -765,6 +769,8 @@ pub async fn list_done_scopes() -> Result<Vec<DoneScope>, ServerFnError> {
                 auto_archive: false,
                 keep_newest: None,
                 older_than_days: None,
+                move_to_source_id: None,
+                move_to_file: crate::types::default_done_file(),
             });
         }
 
@@ -794,7 +800,8 @@ pub async fn list_done_scopes() -> Result<Vec<DoneScope>, ServerFnError> {
             scope.archived_count = archived as u32;
 
             let row = sqlx::query(
-                "SELECT auto_archive, keep_newest, older_than_days FROM done_scopes \
+                "SELECT auto_archive, keep_newest, older_than_days, move_to_source_id, move_to_file \
+                 FROM done_scopes \
                  WHERE username = ? AND origin = ? AND scope_id = ?",
             )
             .bind(&username)
@@ -813,6 +820,17 @@ pub async fn list_done_scopes() -> Result<Vec<DoneScope>, ServerFnError> {
                     .try_get::<Option<i64>, _>("older_than_days")
                     .unwrap_or_default()
                     .map(|v| v as u32);
+                // Calendars are deliberately out of scope for Done-file moves.
+                if scope.origin != "caldav" {
+                    scope.move_to_source_id = row
+                        .try_get::<Option<i64>, _>("move_to_source_id")
+                        .unwrap_or_default();
+                    if let Ok(file) = row.try_get::<String, _>("move_to_file") {
+                        if !file.is_empty() {
+                            scope.move_to_file = file;
+                        }
+                    }
+                }
             }
         }
 
@@ -874,14 +892,47 @@ pub async fn set_done_scope(scope: DoneScope) -> Result<(), ServerFnError> {
     #[cfg(feature = "ssr")]
     {
         let (pool, username) = auth().await?;
+
+        // Moves are only meaningful for markdown sources and note collections;
+        // calendars keep their in-place completion behaviour.
+        let mut move_source = scope.move_to_source_id;
+        if scope.origin == "caldav" {
+            move_source = None;
+        }
+        let mut move_file = scope.move_to_file.trim().to_string();
+        if move_file.is_empty() {
+            move_file = crate::types::default_done_file();
+        }
+        if let Some(source_id) = move_source {
+            move_file =
+                super::done_move::normalize_done_file(&move_file).map_err(ServerFnError::new)?;
+            let exists: Option<i64> = sqlx::query_scalar(
+                "SELECT id FROM markdown_sources \
+                 WHERE id = ? AND username = ? AND enabled = 1",
+            )
+            .bind(source_id)
+            .bind(&username)
+            .fetch_optional(&pool)
+            .await
+            .map_err(|e: sqlx::Error| ServerFnError::new(e.to_string()))?;
+            if exists.is_none() {
+                return Err(ServerFnError::new(
+                    "Done file target is not a connected Markdown source",
+                ));
+            }
+        }
+
         sqlx::query(
             "INSERT INTO done_scopes \
-             (username, origin, scope_id, auto_archive, keep_newest, older_than_days) \
-             VALUES (?, ?, ?, ?, ?, ?) \
+             (username, origin, scope_id, auto_archive, keep_newest, older_than_days, \
+              move_to_source_id, move_to_file) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?) \
              ON CONFLICT(username, origin, scope_id) DO UPDATE SET \
                auto_archive = excluded.auto_archive, \
                keep_newest = excluded.keep_newest, \
-               older_than_days = excluded.older_than_days",
+               older_than_days = excluded.older_than_days, \
+               move_to_source_id = excluded.move_to_source_id, \
+               move_to_file = excluded.move_to_file",
         )
         .bind(&username)
         .bind(&scope.origin)
@@ -889,6 +940,8 @@ pub async fn set_done_scope(scope: DoneScope) -> Result<(), ServerFnError> {
         .bind(if scope.auto_archive { 1i64 } else { 0 })
         .bind(scope.keep_newest.map(|v| v as i64))
         .bind(scope.older_than_days.map(|v| v as i64))
+        .bind(move_source)
+        .bind(&move_file)
         .execute(&pool)
         .await
         .map_err(|e: sqlx::Error| ServerFnError::new(e.to_string()))?;
@@ -1430,6 +1483,9 @@ async fn apply_done_archive(
             .execute(pool)
             .await
             .map_err(|e: sqlx::Error| ServerFnError::new(e.to_string()))?;
+        // A moved item's origin was already emptied when it moved; the move
+        // record only exists to power re-open, which an archived row cannot do.
+        let _ = super::done_move::forget_move(pool, username, &t.origin_key).await;
     }
 
     // Apply the archive-retention window immediately. Normally the tombstones
@@ -1470,6 +1526,23 @@ pub async fn reopen_done_item(id: i64) -> Result<(), ServerFnError> {
 
         let origin: String = row.try_get("origin").unwrap_or_default();
         let origin_key: String = row.try_get("origin_key").unwrap_or_default();
+
+        // A moved item's origin was emptied on completion; restore it from the
+        // move record and drop the Done-file line instead of rewriting the tag
+        // in place (backlog #170).
+        if matches!(origin.as_str(), "markdown" | "note")
+            && super::done_move::reopen_moved_item(
+                &pool,
+                &username,
+                &data_dir,
+                &git_pusher,
+                &md_trigger,
+                &origin_key,
+            )
+            .await?
+        {
+            return Ok(());
+        }
 
         match origin.as_str() {
             "markdown" => {

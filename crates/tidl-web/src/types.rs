@@ -962,6 +962,22 @@ pub struct DoneScope {
     pub keep_newest: Option<u32>,
     #[serde(default)]
     pub older_than_days: Option<u32>,
+    /// When set, completed items from this scope are moved out of their origin
+    /// into a dedicated Done file in this markdown source (backlog #170).
+    /// `None` keeps the existing in-place `#done` behaviour; never set for
+    /// calendars.
+    #[serde(default)]
+    pub move_to_source_id: Option<i64>,
+    /// Done-file path relative to the target source's root. Defaults to
+    /// `Done.md`; ignored when `move_to_source_id` is `None`.
+    #[serde(default = "default_done_file")]
+    pub move_to_file: String,
+}
+
+/// Default destination file for completed-item moves: a `Done.md` at the root
+/// of the mapped markdown source.
+pub fn default_done_file() -> String {
+    "Done.md".to_string()
 }
 
 /// Per-user archive settings.

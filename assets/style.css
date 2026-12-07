@@ -6282,6 +6282,20 @@ html.dark .curve-band--upcoming {
     width: 5rem;
 }
 
+.done-move-target {
+    flex: 0 1 12rem;
+    min-width: 8rem;
+}
+
+.done-move-file {
+    flex: 1 1 10rem;
+    min-width: 8rem;
+}
+
+.done-move-file:disabled {
+    opacity: 0.55;
+}
+
 .done-archive-settings {
     display: flex;
     align-items: center;

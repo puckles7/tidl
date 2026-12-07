@@ -16,7 +16,7 @@ A CalDAV server that bridges your calendar and tasks with your markdown knowledg
 
 - **One priority scale** — 1–100 everywhere, projected onto CalDAV's native 1–9 `PRIORITY` at the wire boundary.
 - **Focus** — Urgency-ranked list of events, tasks, and awaits, with content/horizon filters, inline creation, per-item suppression, and an explainable score breakdown.
-- **Done** — Completed items from markdown, notes, and CalDAV in one place, with reopen, archive, and per-source retention rules.
+- **Done** — Completed items from markdown, notes, and CalDAV in one place, with reopen, archive, per-source retention rules, and an option to move finished markdown/note items into a dedicated Done file in a connected repository.
 - **Priority curves** — Drag-editable graphs that reshape how urgency is scored.
 - **Flexible sources** — Tasks work as standalone calendar items or inline in notes and markdown; awaits and pending calendar events are date-driven items that surface together in Focus.
 
@@ -29,7 +29,7 @@ A CalDAV server that bridges your calendar and tasks with your markdown knowledg
 ### Markdown
 
 - **Editing** — In-app editor, or open git sources from your own clone (and filesystem sources on the tidl host) in your local editor. Configure it once under Settings → Editors.
-- **Task extraction** — `#task` / `#await` tags become real tasks; completing one rewrites it to a recoverable `#done` record.
+- **Task extraction** — `#task` / `#await` tags become real tasks; completing one rewrites it to a recoverable `#done` record, or (optionally) moves it into a dedicated Done file in a connected repository.
 - **Navigation** — `[[wikilinks]]` with a back stack and a `Ctrl/⌘+K` fuzzy file finder.
 - **Consolidate** — Move content between notes and markdown files in either direction.
 
@@ -227,6 +227,19 @@ tidl extracts tasks and await items from your markdown notes and keeps them in s
 - `#await/<YYYY-MM-DD>/<slug>` — Await item for a specific date (dormant until then, no priority of its own)
 - `#done/<completed>/p<N>/<slug>`, `#done/<completed>/t<due>/<slug>`, `#done/<completed>/<due>/<slug>` — a checked-off task/dated-task/await (written automatically on completion). Keeps the original priority or due date plus the completion date; not parsed as a task or await, so it drops out of Focus but stays in the file as a record. Its preview checkbox is live: un-checking rewrites it back to the original tag. Older `#done/<slug>` records still render (checked, disabled) but can't be re-opened — their original parameters were never stored.
 
+### Done file
+
+Settings → Done can map every markdown source and note collection to a Done
+file (default `Done.md`) in any connected markdown source. When enabled,
+completing one of that scope's tasks removes its `#task`/`#await` tag from the
+origin (the surrounding prose stays) and appends a readable
+`- [x] Buy milk #done/2026-12-07/p50/buy-milk` line to the Done file instead.
+The Done file is an ordinary source file, so the Done tab keeps tracking the
+item; re-opening it restores the active tag at its original file/note and
+removes the Done-file line. Calendar tasks are not moved — their completed
+VTODOs do not clutter a user file.
+
+
 A tag can sit anywhere on a line: on its own (rendered as a block-level chip, so consecutive tag lines stay separate), trailing a list item's text, or inline in a sentence — surrounding text is ordinary markdown and renders independently of the chip. Several tags on one line each become their own chip, their own task/await in Focus and over CalDAV, and completing/re-opening targets the exact one you clicked.
 
 ### Sources
@@ -260,7 +273,7 @@ Access at `http://localhost:3060`:
 - **Calendar** — Day / Work week / Week / Month views with event management, drag-to-resize, all-day events, search, and an adjustable hour zoom. Overlapping timed events nest with a small indent (iPhone-calendar style) so titles stay readable, while same-start events remain side by side.
 - **Focus** — Urgency-ranked list of events, tasks, and awaits, with content/horizon filters, inline `+ Task` / `+ Await` creation, per-item suppression, and a score explainer.
 - **Notes** — Colour-coded, optionally shared collections with pin, search, labels, inline images, and inline tasks/awaits; imports Google Keep archives.
-- **Done** — Completed items from markdown, notes, and calendars, with search, origin filtering, reopen, archive, and retention clean-up.
+- **Done** — Completed items from markdown, notes, and calendars, with search, origin filtering, reopen, archive, retention clean-up, and optional moving of finished markdown/note items into a dedicated Done file in a connected repository.
 - **Contacts** — Address book in colour-coded, optionally shared collections, with rich contact fields and CardDAV sync.
 - **Note Editor** — In-app markdown editor with wikilink navigation and a back stack.
 - **Settings** — Calendars, sharing, app tokens, markdown sources, SMTP, preferences, and priority curves; admins also get user management.

@@ -63,6 +63,7 @@ const USERNAME_COLUMNS: &[(&str, &str)] = &[
     ("done_items", "username"),
     ("done_scopes", "username"),
     ("done_settings", "username"),
+    ("done_moves", "username"),
     ("sessions", "username"),
     ("email_verifications", "username"),
     ("email_change_requests", "username"),

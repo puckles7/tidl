@@ -1127,6 +1127,62 @@ pub async fn complete_todo_item(uid: String, completed: bool) -> Result<(), Serv
                 let ordinal = parsed.as_ref().map(|u| u.ordinal_u32()).unwrap_or(0) as usize;
 
                 if let Some(sid) = source_id {
+                    // A scope mapped to a Done file moves the item out of its
+                    // origin instead of rewriting the tag in place (backlog
+                    // #170).
+                    if let Some(target) = super::done_move::move_target(
+                        &pool,
+                        &effective_username,
+                        "markdown",
+                        &sid.to_string(),
+                    )
+                    .await?
+                    {
+                        let line_idx = source_line.map(|n| (n - 1) as usize).unwrap_or_else(|| {
+                            parsed
+                                .as_ref()
+                                .map(|u| u.line_u32().saturating_sub(1) as usize)
+                                .unwrap_or(0)
+                        });
+                        super::done_move::move_markdown_item(
+                            &pool,
+                            &effective_username,
+                            &data_dir,
+                            &git_pusher,
+                            &md_trigger,
+                            sid,
+                            &rel_path,
+                            line_idx,
+                            ordinal,
+                            &target,
+                            chrono::Utc::now().date_naive(),
+                        )
+                        .await?;
+                        // The active tag is gone, so the mirrored VTODO is
+                        // stale; drop it now rather than waiting for the
+                        // re-sync.
+                        sqlx::query("DELETE FROM events WHERE uid = ? AND username = ?")
+                            .bind(&uid)
+                            .bind(&effective_username)
+                            .execute(&pool)
+                            .await
+                            .map_err(|e: sqlx::Error| ServerFnError::new(e.to_string()))?;
+                        if let Some(cal) = row
+                            .try_get::<Option<String>, _>("calendar")
+                            .unwrap_or_default()
+                        {
+                            bump_caldav_sync_token(
+                                &pool,
+                                &effective_username,
+                                &cal,
+                                &uid,
+                                "deleted",
+                            )
+                            .await;
+                        }
+                        return Ok(());
+                    }
+
                     let row = sqlx::query(
                         "SELECT type, config FROM markdown_sources WHERE id = ? AND username = ?",
                     )
@@ -1213,6 +1269,61 @@ pub async fn complete_todo_item(uid: String, completed: bool) -> Result<(), Serv
                 .get(3)
                 .and_then(|s| s.parse::<usize>().ok())
                 .unwrap_or(0);
+
+            // A note collection mapped to a Done file moves the token out of
+            // the note body instead of rewriting it in place (backlog #170).
+            if let Some(line_no) = line {
+                let collection_id: Option<i64> =
+                    sqlx::query_scalar("SELECT collection_id FROM notes WHERE id = ?")
+                        .bind(note_id)
+                        .fetch_optional(&pool)
+                        .await
+                        .map_err(|e: sqlx::Error| ServerFnError::new(e.to_string()))?;
+                if let Some(collection_id) = collection_id {
+                    if let Some(target) = super::done_move::move_target(
+                        &pool,
+                        &effective_username,
+                        "note",
+                        &collection_id.to_string(),
+                    )
+                    .await?
+                    {
+                        super::done_move::move_note_item(
+                            &pool,
+                            &effective_username,
+                            &data_dir,
+                            &git_pusher,
+                            &md_trigger,
+                            note_id,
+                            line_no,
+                            ordinal,
+                            &target,
+                            completed_date,
+                        )
+                        .await?;
+                        sqlx::query("DELETE FROM events WHERE uid = ? AND username = ?")
+                            .bind(&uid)
+                            .bind(&effective_username)
+                            .execute(&pool)
+                            .await
+                            .map_err(|e: sqlx::Error| ServerFnError::new(e.to_string()))?;
+                        if let Some(cal) = row
+                            .try_get::<Option<String>, _>("calendar")
+                            .unwrap_or_default()
+                        {
+                            bump_caldav_sync_token(
+                                &pool,
+                                &effective_username,
+                                &cal,
+                                &uid,
+                                "deleted",
+                            )
+                            .await;
+                        }
+                        return Ok(());
+                    }
+                }
+            }
 
             let text: Option<String> = sqlx::query_scalar("SELECT text FROM notes WHERE id = ?")
                 .bind(note_id)
@@ -1562,6 +1673,30 @@ pub async fn complete_markdown_task(
 
         let line_idx = line.saturating_sub(1) as usize;
         let completed = chrono::Utc::now().date_naive();
+
+        // A source mapped to a Done file moves the item out of its file instead
+        // of rewriting its tag to `#done` in place (backlog #170).
+        if let Some(target) =
+            super::done_move::move_target(&pool, &username, "markdown", &source_id.to_string())
+                .await?
+        {
+            super::done_move::move_markdown_item(
+                &pool,
+                &username,
+                &data_dir,
+                &git_pusher,
+                &md_trigger,
+                source_id,
+                rel_path,
+                line_idx,
+                ordinal as usize,
+                &target,
+                completed,
+            )
+            .await?;
+            return Ok(());
+        }
+
         markdown_line_transform(
             &data_dir,
             &git_pusher,
@@ -1628,6 +1763,23 @@ pub async fn reopen_markdown_task(
         let source_type: String = row.try_get("type").unwrap_or_default();
         let config_json: String = row.try_get("config").unwrap_or_default();
         let v: serde_json::Value = serde_json::from_str(&config_json).unwrap_or_default();
+
+        // A moved item's real origin is somewhere else entirely: restore it
+        // and drop the Done-file line instead of rewriting this tag in place
+        // (backlog #170).
+        let done_key = format!("md:{source_id}:{rel_path}:{line}:{ordinal}");
+        if super::done_move::reopen_moved_item(
+            &pool,
+            &username,
+            &data_dir,
+            &git_pusher,
+            &md_trigger,
+            &done_key,
+        )
+        .await?
+        {
+            return Ok(());
+        }
 
         let line_idx = line.saturating_sub(1) as usize;
         markdown_line_transform(
