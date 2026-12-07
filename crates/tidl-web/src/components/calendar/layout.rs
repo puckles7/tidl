@@ -119,9 +119,34 @@ pub fn compute_allday_layout(events: &[Event], week_days: &[(i32, u32, u32)]) ->
         .collect()
 }
 
+/// Minimum vertical separation (px) between the tops of two overlapping events
+/// for the later one to be drawn *nested* (indented over the earlier) instead
+/// of side by side. Roughly one title line plus the block's padding: when a
+/// later block starts inside the earlier block's title band, indenting it would
+/// paint over that title, so the two must split the width instead.
+const TITLE_BAND_PX: f64 = 20.0;
+/// Preferred horizontal indent (percent of the day column) added per nesting
+/// level.
+const INDENT_STEP_PCT: f64 = 6.0;
+/// Never shrink a nesting level below this share of the column width; the
+/// indent step is reduced for very deep stacks to honour it.
+const MIN_LEVEL_WIDTH_PCT: f64 = 35.0;
+
 /// For each timed event in `events` (already filtered to one day), return
 /// `(left_pct, width_pct)` — the horizontal slot within the column.
-pub fn compute_layout(events: &[Event]) -> Vec<(f64, f64)> {
+///
+/// Modelled on the iPhone calendar: events that start at (nearly) the same time
+/// share the width side by side, but an event that starts far enough below an
+/// already-running one is *nested* — right-aligned, with a small left indent so
+/// the event underneath stays visible in its own colour. This keeps titles
+/// readable instead of dividing the column into ever-narrower strips: a stack of
+/// `N` staggered events now loses only `N * INDENT_STEP_PCT` width in total
+/// rather than shrinking every card to `100 / N` percent.
+///
+/// `px_per_hour` is the current grid scale (CSS `--hour-h`). It is used only to
+/// turn the fixed pixel height of a title line into a start-time threshold, so
+/// the "same time → side by side" rule holds at every zoom level.
+pub fn compute_layout(events: &[Event], px_per_hour: f64) -> Vec<(f64, f64)> {
     let n = events.len();
     if n == 0 {
         return vec![];
@@ -137,67 +162,75 @@ pub fn compute_layout(events: &[Event]) -> Vec<(f64, f64)> {
     };
 
     let mut order: Vec<usize> = (0..n).collect();
-    order.sort_by_key(|&i| s_m(&events[i]));
+    order.sort_by(|&a, &b| {
+        s_m(&events[a])
+            .cmp(&s_m(&events[b]))
+            .then(e_m(&events[a]).cmp(&e_m(&events[b])))
+            .then(a.cmp(&b))
+    });
 
-    let mut lanes: Vec<i32> = vec![0; n];
-    let mut lane_end: Vec<i32> = Vec::new();
-
+    // Group events that must share the horizontal band: each new event joins
+    // the previous group only when it still overlaps that group (so there is
+    // something underneath to nest over) *and* starts within one title-line
+    // height of the group's latest start (so its title would collide with the
+    // previous block's title if drawn nested instead).
+    struct Group {
+        members: Vec<usize>,
+        last_start: i32,
+        max_end: i32,
+    }
+    let mut groups: Vec<Group> = Vec::new();
     for &i in &order {
         let start = s_m(&events[i]);
-        let lane = lane_end
-            .iter()
-            .position(|&end| end <= start)
-            .unwrap_or_else(|| {
-                lane_end.push(0);
-                lane_end.len() - 1
-            });
-        lanes[i] = lane as i32;
-        lane_end[lane] = e_m(&events[i]);
-    }
-
-    let overlaps = |a: usize, b: usize| -> bool {
-        s_m(&events[a]) < e_m(&events[b]) && s_m(&events[b]) < e_m(&events[a])
-    };
-
-    let mut parent: Vec<usize> = (0..n).collect();
-    fn find(p: &mut Vec<usize>, x: usize) -> usize {
-        if p[x] != x {
-            p[x] = find(p, p[x]);
-        }
-        p[x]
-    }
-    for a in 0..n {
-        for b in (a + 1)..n {
-            if overlaps(a, b) {
-                let ra = find(&mut parent, a);
-                let rb = find(&mut parent, b);
-                if ra != rb {
-                    parent[ra] = rb;
-                }
+        let end = e_m(&events[i]);
+        if let Some(g) = groups.last_mut() {
+            let gap_px = (start - g.last_start) as f64 / 60.0 * px_per_hour.max(0.0);
+            if g.max_end > start && gap_px < TITLE_BAND_PX {
+                g.members.push(i);
+                g.last_start = start;
+                g.max_end = g.max_end.max(end);
+                continue;
             }
         }
+        groups.push(Group {
+            members: vec![i],
+            last_start: start,
+            max_end: end,
+        });
     }
 
-    let mut cluster_max: std::collections::HashMap<usize, i32> = std::collections::HashMap::new();
-    for (i, &lane) in lanes.iter().enumerate() {
-        let root = find(&mut parent, i);
-        let entry = cluster_max.entry(root).or_insert(0);
-        if lane > *entry {
-            *entry = lane;
+    // Each group nests one level deeper than the deepest group still on screen
+    // when it starts; groups separated in time reuse the same level (full
+    // width again once everything above them has ended).
+    let mut levels: Vec<usize> = vec![0; groups.len()];
+    for gi in 0..groups.len() {
+        let start = s_m(&events[groups[gi].members[0]]);
+        let mut deepest: Option<usize> = None;
+        for pj in 0..gi {
+            if groups[pj].max_end > start {
+                deepest = Some(deepest.map_or(levels[pj], |d| d.max(levels[pj])));
+            }
+        }
+        levels[gi] = deepest.map_or(0, |d| d + 1);
+    }
+
+    let max_level = levels.iter().copied().max().unwrap_or(0);
+    let indent = if max_level == 0 {
+        0.0
+    } else {
+        INDENT_STEP_PCT.min((100.0 - MIN_LEVEL_WIDTH_PCT) / max_level as f64)
+    };
+
+    let mut result = vec![(0.0, 100.0); n];
+    for (gi, g) in groups.iter().enumerate() {
+        let offset = levels[gi] as f64 * indent;
+        let available = (100.0 - offset).max(0.0);
+        let width = available / g.members.len() as f64;
+        for (j, &i) in g.members.iter().enumerate() {
+            result[i] = (offset + j as f64 * width, width);
         }
     }
-
-    lanes
-        .iter()
-        .enumerate()
-        .map(|(i, &lane)| {
-            let root = find(&mut parent, i);
-            let num_lanes = cluster_max[&root] + 1;
-            let left_pct = lane as f64 / num_lanes as f64 * 100.0;
-            let width_pct = 100.0 / num_lanes as f64;
-            (left_pct, width_pct)
-        })
-        .collect()
+    result
 }
 
 /// Per-day render info for the month mini-calendar's event-line indicator.
@@ -604,6 +637,136 @@ mod tests {
         let mid = marks[15].as_ref().unwrap();
         assert!(mid.multiday);
         assert!(mid.join_left && mid.join_right);
+    }
+
+    // ── compute_layout (iPhone-style nesting) ───────────────────────────────
+
+    fn approx(a: f64, b: f64) -> bool {
+        (a - b).abs() < 1e-6
+    }
+
+    #[test]
+    fn single_timed_event_takes_full_width() {
+        let ev = make_event("2025-04-15 09:00", "2025-04-15 10:00", false);
+        let slots = compute_layout(&[ev], 60.0);
+        assert_eq!(slots.len(), 1);
+        assert!(approx(slots[0].0, 0.0));
+        assert!(approx(slots[0].1, 100.0));
+    }
+
+    #[test]
+    fn sequential_events_both_take_full_width() {
+        let a = make_event("2025-04-15 09:00", "2025-04-15 10:00", false);
+        let b = make_event("2025-04-15 10:00", "2025-04-15 11:00", false);
+        let slots = compute_layout(&[a, b], 60.0);
+        assert!(slots
+            .iter()
+            .all(|&(l, w)| approx(l, 0.0) && approx(w, 100.0)));
+    }
+
+    #[test]
+    fn same_start_events_split_side_by_side() {
+        let a = make_event("2025-04-15 09:00", "2025-04-15 10:00", false);
+        let b = make_event("2025-04-15 09:00", "2025-04-15 10:00", false);
+        let c = make_event("2025-04-15 09:00", "2025-04-15 10:00", false);
+        let slots = compute_layout(&[a, b, c], 60.0);
+        for (i, &(left, width)) in slots.iter().enumerate() {
+            assert!(approx(width, 100.0 / 3.0), "event {i} width {width}");
+            assert!(
+                approx(left, i as f64 * 100.0 / 3.0),
+                "event {i} left {left}"
+            );
+        }
+    }
+
+    #[test]
+    fn staggered_overlap_nests_with_indent_instead_of_shrinking() {
+        // B starts 30 min after A: at 60 px/hour that is 30 px, clear of A's
+        // title band, so B nests to the right with only the indent lost.
+        let a = make_event("2025-04-15 09:00", "2025-04-15 10:00", false);
+        let b = make_event("2025-04-15 09:30", "2025-04-15 10:30", false);
+        let slots = compute_layout(&[a, b], 60.0);
+        assert!(approx(slots[0].0, 0.0));
+        assert!(approx(slots[0].1, 100.0));
+        assert!(approx(slots[1].0, INDENT_STEP_PCT));
+        assert!(approx(slots[1].1, 100.0 - INDENT_STEP_PCT));
+    }
+
+    #[test]
+    fn three_staggered_overlaps_stay_wide() {
+        let a = make_event("2025-04-15 09:00", "2025-04-15 11:00", false);
+        let b = make_event("2025-04-15 09:30", "2025-04-15 11:00", false);
+        let c = make_event("2025-04-15 10:00", "2025-04-15 11:00", false);
+        let slots = compute_layout(&[a, b, c], 60.0);
+        // The old algorithm gave all three 33% width; nesting keeps them wide.
+        assert!(slots[0].1 >= 99.0);
+        assert!(slots[1].1 >= 90.0);
+        assert!(slots[2].1 >= 85.0);
+        assert!(slots[0].0 < slots[1].0 && slots[1].0 < slots[2].0);
+        // Right edges align at the column edge for a clean nested cascade.
+        for &(left, width) in &slots {
+            assert!(approx(left + width, 100.0));
+        }
+    }
+
+    #[test]
+    fn same_start_group_nests_inside_an_earlier_event() {
+        let a = make_event("2025-04-15 08:00", "2025-04-15 12:00", false);
+        let b = make_event("2025-04-15 09:00", "2025-04-15 10:00", false);
+        let c = make_event("2025-04-15 09:00", "2025-04-15 10:00", false);
+        let slots = compute_layout(&[a, b, c], 60.0);
+        assert!(approx(slots[0].0, 0.0) && approx(slots[0].1, 100.0));
+        // The two same-start events share the nested band side by side.
+        let avail = 100.0 - INDENT_STEP_PCT;
+        assert!(approx(slots[1].0, INDENT_STEP_PCT));
+        assert!(approx(slots[1].1, avail / 2.0));
+        assert!(approx(slots[2].0, INDENT_STEP_PCT + avail / 2.0));
+        assert!(approx(slots[2].1, avail / 2.0));
+    }
+
+    #[test]
+    fn close_starts_split_instead_of_nesting() {
+        // B starts 10 min after A; at 60 px/hour that is inside A's title band,
+        // so B must sit beside A rather than cover A's title.
+        let a = make_event("2025-04-15 09:00", "2025-04-15 10:00", false);
+        let b = make_event("2025-04-15 09:10", "2025-04-15 10:10", false);
+        let slots = compute_layout(&[a, b], 60.0);
+        assert!(approx(slots[0].0, 0.0) && approx(slots[0].1, 50.0));
+        assert!(approx(slots[1].0, 50.0) && approx(slots[1].1, 50.0));
+    }
+
+    #[test]
+    fn nested_event_full_width_again_after_ancestor_ends() {
+        let a = make_event("2025-04-15 09:00", "2025-04-15 10:00", false);
+        let b = make_event("2025-04-15 09:30", "2025-04-15 10:30", false);
+        let c = make_event("2025-04-15 11:00", "2025-04-15 12:00", false);
+        let slots = compute_layout(&[a, b, c], 60.0);
+        assert!(approx(slots[2].0, 0.0) && approx(slots[2].1, 100.0));
+    }
+
+    #[test]
+    fn deep_stack_keeps_a_usable_minimum_width() {
+        // 20 long events starting 30 min apart all overlap by the end; the
+        // indent shrinks so the deepest level never drops below the floor.
+        let events: Vec<Event> = (0..20)
+            .map(|i| {
+                let mins = 9 * 60 + i * 30;
+                let (sh, sm) = (mins / 60, mins % 60);
+                make_event(
+                    &format!("2025-04-15 {sh:02}:{sm:02}"),
+                    "2025-04-15 23:00",
+                    false,
+                )
+            })
+            .collect();
+        let slots = compute_layout(&events, 60.0);
+        for &(left, width) in &slots {
+            assert!(
+                width >= MIN_LEVEL_WIDTH_PCT - 1e-6,
+                "width {width} too small"
+            );
+            assert!(left + width <= 100.0 + 1e-6);
+        }
     }
 
     #[test]

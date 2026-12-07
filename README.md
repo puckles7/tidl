@@ -257,7 +257,7 @@ Tested with iOS Contacts, Thunderbird, Android DAVx⁵ (including in Android App
 
 Access at `http://localhost:3060`:
 
-- **Calendar** — Day / Work week / Week / Month views with event management, drag-to-resize, all-day events, search, and an adjustable hour zoom.
+- **Calendar** — Day / Work week / Week / Month views with event management, drag-to-resize, all-day events, search, and an adjustable hour zoom. Overlapping timed events nest with a small indent (iPhone-calendar style) so titles stay readable, while same-start events remain side by side.
 - **Focus** — Urgency-ranked list of events, tasks, and awaits, with content/horizon filters, inline `+ Task` / `+ Await` creation, per-item suppression, and a score explainer.
 - **Notes** — Colour-coded, optionally shared collections with pin, search, labels, inline images, and inline tasks/awaits; imports Google Keep archives.
 - **Done** — Completed items from markdown, notes, and calendars, with search, origin filtering, reopen, archive, and retention clean-up.

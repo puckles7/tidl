@@ -826,8 +826,15 @@ pub fn WeekGrid(
                             Memo::new(move |_| {
                                 #[cfg(target_arch = "wasm32")]
                                 let t0 = perf_now();
-                                let evs = day_events();
-                                let layout = compute_layout(&evs);
+                                let mut evs = day_events();
+                                // Ascending start order: layout grouping relies on it, and
+                                // later-starting nested blocks paint on top of earlier ones.
+                                evs.sort_by(|a, b| {
+                                    a.start.cmp(&b.start)
+                                        .then(a.end.cmp(&b.end))
+                                        .then(a.id.cmp(&b.id))
+                                });
+                                let layout = compute_layout(&evs, hour_h.get());
                                 let result = evs.into_iter().zip(layout)
                                     .map(|(e, (sl, sw))| (e.id.clone(), sl, sw))
                                     .collect();

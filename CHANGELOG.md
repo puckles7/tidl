@@ -14,6 +14,10 @@ documented in [`docs/releasing.md`](docs/releasing.md).
 
 ### Changed
 
+- Overlapping timed events in the day/week grid now nest with a small indent
+  (iPhone-calendar style) instead of always splitting the column into equally
+  narrow strips, so titles stay readable. Events that start at the same time
+  still render side by side. (tracker #2)
 - Focus' "Show in calendar" now centers the highlighted event vertically in the
   week grid instead of pinning it to the top edge. (#157)
 - Focus' "Show in calendar" navigates client-side instead of reloading the whole
