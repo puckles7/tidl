@@ -1104,10 +1104,7 @@ END:VCALENDAR";
     fn sanitize_google_continuation_uid_rewrites() {
         let uid = "meeting-abc123_R20231118T090000@google.com";
         let got = sanitize_google_continuation_uid(uid);
-        assert_eq!(
-            got,
-            "meeting-abc123-20231118T090000@tidl.local",
-        );
+        assert_eq!(got, "meeting-abc123-20231118T090000@tidl.local",);
     }
 
     #[test]
@@ -1144,8 +1141,7 @@ END:VCALENDAR";
         // UID folded across two lines as in a real-world ICS
         let ical = "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:meeting-abc123_R20231118T09\r\n 0000@google.com\r\nSUMMARY:Test\r\nEND:VEVENT\r\nEND:VCALENDAR";
         let old_uid = "meeting-abc123_R20231118T090000@google.com";
-        let new_uid =
-            "meeting-abc123-20231118T090000@tidl.local";
+        let new_uid = "meeting-abc123-20231118T090000@tidl.local";
         let result = rewrite_uid_in_ical(ical, old_uid, new_uid);
         assert!(result.contains(&format!("UID:{new_uid}")), "got: {result}");
         assert!(

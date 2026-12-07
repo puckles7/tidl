@@ -321,10 +321,9 @@ pub fn MarkdownFileEditor(
                 )
             };
             #[cfg(feature = "hydrate")]
-            if let (Some(id), Some((from, to))) = (
-                editor_id.get_untracked(),
-                task_edit_range.get_untracked(),
-            ) {
+            if let (Some(id), Some((from, to))) =
+                (editor_id.get_untracked(), task_edit_range.get_untracked())
+            {
                 tidl_editor_replace(id, from as f64, to as f64, &token);
             }
             #[cfg(not(feature = "hydrate"))]

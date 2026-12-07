@@ -108,10 +108,12 @@ impl ModalEsc {
 /// id wins while it's open — so Escape closes the editor, not the preview.
 #[cfg(target_arch = "wasm32")]
 fn topmost_backdrop_id() -> Option<u64> {
-    use wasm_bindgen::JsCast as _;
+    use web_sys::wasm_bindgen::JsCast as _;
 
     let doc = web_sys::window()?.document()?;
-    let nodes = doc.query_selector_all(".dialog-backdrop, .md-editor-overlay").ok()?;
+    let nodes = doc
+        .query_selector_all(".dialog-backdrop, .md-editor-overlay")
+        .ok()?;
     let mut found = None;
     for i in 0..nodes.length() {
         let Some(el) = nodes

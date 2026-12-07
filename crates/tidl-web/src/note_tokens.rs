@@ -819,7 +819,10 @@ mod tests {
 
     #[test]
     fn bullets_preserves_trailing_newline() {
-        assert_eq!(bullets_to_checklist("- Milk\n").unwrap(), "#task/p50/milk\n");
+        assert_eq!(
+            bullets_to_checklist("- Milk\n").unwrap(),
+            "#task/p50/milk\n"
+        );
     }
 
     #[test]

@@ -166,13 +166,12 @@ impl UserStore {
         is_admin: bool,
     ) -> Result<bool> {
         let email_lc = email.to_lowercase();
-        let existing: Option<i64> = sqlx::query_scalar(
-            "SELECT id FROM users WHERE email = ? OR username = ? LIMIT 1",
-        )
-        .bind(&email_lc)
-        .bind(username)
-        .fetch_optional(&self.pool)
-        .await?;
+        let existing: Option<i64> =
+            sqlx::query_scalar("SELECT id FROM users WHERE email = ? OR username = ? LIMIT 1")
+                .bind(&email_lc)
+                .bind(username)
+                .fetch_optional(&self.pool)
+                .await?;
 
         if existing.is_some() {
             return Ok(false);
@@ -858,7 +857,10 @@ mod tests {
             .unwrap();
         assert_eq!(user.display_name, "Alice");
         assert!(!user.is_admin);
-        assert!(UserStore::verify_password("pw12345678", &user.password_hash));
+        assert!(UserStore::verify_password(
+            "pw12345678",
+            &user.password_hash
+        ));
     }
 
     #[sqlx::test(migrations = "../../migrations")]

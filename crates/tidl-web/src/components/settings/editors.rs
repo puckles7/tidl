@@ -37,9 +37,8 @@ pub(super) fn EditorsPanel(on_close: impl Fn() + Send + Sync + 'static) -> impl 
     // Older releases stored the tidl-host command in `user_preferences`
     // instead of this browser. Surface it as the initial override so existing
     // installs keep working and users can see what will be launched.
-    let stored_server_cmd = use_context::<UserPrefsCtx>()
-        .map(|s| s.get_untracked().open_in_editor_cmd)
-        .flatten();
+    let stored_server_cmd =
+        use_context::<UserPrefsCtx>().and_then(|s| s.get_untracked().open_in_editor_cmd);
 
     let editor_id = RwSignal::new(initial.editor_id.clone());
     let template = RwSignal::new(initial.template.clone());
