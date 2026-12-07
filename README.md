@@ -235,9 +235,10 @@ completing one of that scope's tasks removes its `#task`/`#await` tag from the
 origin (the surrounding prose stays) and appends a readable
 `- [x] Buy milk #done/2026-12-07/p50/buy-milk` line to the Done file instead.
 The Done file is an ordinary source file, so the Done tab keeps tracking the
-item; re-opening it restores the active tag at its original file/note and
-removes the Done-file line. Calendar tasks are not moved — their completed
-VTODOs do not clutter a user file.
+item; re-opening it restores the active tag at its original position in the
+file/note (best effort if the file changed) and removes the Done-file line.
+Settings labels each row as a markdown repo or note collection. Calendar tasks
+are not moved — their completed VTODOs do not clutter a user file.
 
 
 A tag can sit anywhere on a line: on its own (rendered as a block-level chip, so consecutive tag lines stay separate), trailing a list item's text, or inline in a sentence — surrounding text is ordinary markdown and renders independently of the chip. Several tags on one line each become their own chip, their own task/await in Focus and over CalDAV, and completing/re-opening targets the exact one you clicked.

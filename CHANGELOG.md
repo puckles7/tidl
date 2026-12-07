@@ -18,8 +18,10 @@ documented in [`docs/releasing.md`](docs/releasing.md).
   dedicated Done file (default `Done.md`) in any connected markdown repository.
   Completing a mapped item strips its `#task`/`#await` tag from the origin and
   appends a readable `- [x] … #done/…` line to the Done file instead; re-opening
-  it restores the tag/token at its original file or note and removes the log
-  line. Calendar tasks are unaffected. (#170)
+  it restores the tag/token at its original file or note (best effort if the
+  line moved or the text changed) and removes the log line. Restored note tasks
+  are re-synced so their card checkbox works immediately. Calendar tasks are
+  unaffected. (#170)
 
 ### Changed
 

@@ -1439,21 +1439,35 @@ async fn apply_done_archive(
 
     // ── note ──
     for (note_id, archives) in note_groups {
-        let text: Option<String> = sqlx::query_scalar("SELECT text FROM notes WHERE id = ?")
+        let row = sqlx::query("SELECT text, calendar_name FROM notes WHERE id = ?")
             .bind(note_id)
             .fetch_optional(pool)
             .await
             .map_err(|e: sqlx::Error| ServerFnError::new(e.to_string()))?;
-        let Some(text) = text else { continue };
+        let Some(row) = row else { continue };
+        let text: String = row.try_get("text").unwrap_or_default();
+        let calendar: Option<String> = row.try_get("calendar_name").unwrap_or_default();
         let refs: Vec<(usize, usize)> = archives
             .iter()
             .map(|(l, o)| (*l as usize, *o as usize))
             .collect();
         let new_text = crate::note_tokens::remove_tokens(&text, &refs);
+        // Rebuild the note's inline events in the same transaction: removing
+        // tokens (and dropping emptied lines) shifts later uids, so without a
+        // re-sync the remaining tasks' card checkboxes would target gone rows.
+        let mut tx = pool
+            .begin()
+            .await
+            .map_err(|e: sqlx::Error| ServerFnError::new(e.to_string()))?;
         sqlx::query("UPDATE notes SET text = ?, updated_at = datetime('now') WHERE id = ?")
             .bind(&new_text)
             .bind(note_id)
-            .execute(pool)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e: sqlx::Error| ServerFnError::new(e.to_string()))?;
+        super::notes::sync_note_tokens(&mut tx, username, note_id, calendar.as_deref(), &new_text)
+            .await?;
+        tx.commit()
             .await
             .map_err(|e: sqlx::Error| ServerFnError::new(e.to_string()))?;
     }
@@ -1583,22 +1597,40 @@ pub async fn reopen_done_item(id: i64) -> Result<(), ServerFnError> {
             "note" => {
                 let (note_id, line, ordinal) = parse_note_key(&origin_key)
                     .ok_or_else(|| ServerFnError::new("Bad note key"))?;
-                let text: Option<String> =
-                    sqlx::query_scalar("SELECT text FROM notes WHERE id = ?")
-                        .bind(note_id)
-                        .fetch_optional(&pool)
+                let row = sqlx::query("SELECT text, calendar_name FROM notes WHERE id = ?")
+                    .bind(note_id)
+                    .fetch_optional(&pool)
+                    .await
+                    .map_err(|e: sqlx::Error| ServerFnError::new(e.to_string()))?;
+                let row = row.ok_or_else(|| ServerFnError::new("Note not found"))?;
+                let text: String = row.try_get("text").unwrap_or_default();
+                let calendar: Option<String> = row.try_get("calendar_name").unwrap_or_default();
+                if let Some(new_text) = crate::note_tokens::reopen_token_at(&text, line, ordinal) {
+                    // Restore the token and its mirrored VTODO together, so the
+                    // note card's checkbox works immediately.
+                    let mut tx = pool
+                        .begin()
                         .await
                         .map_err(|e: sqlx::Error| ServerFnError::new(e.to_string()))?;
-                let text = text.ok_or_else(|| ServerFnError::new("Note not found"))?;
-                if let Some(new_text) = crate::note_tokens::reopen_token_at(&text, line, ordinal) {
                     sqlx::query(
                         "UPDATE notes SET text = ?, updated_at = datetime('now') WHERE id = ?",
                     )
                     .bind(&new_text)
                     .bind(note_id)
-                    .execute(&pool)
+                    .execute(&mut *tx)
                     .await
                     .map_err(|e: sqlx::Error| ServerFnError::new(e.to_string()))?;
+                    super::notes::sync_note_tokens(
+                        &mut tx,
+                        &username,
+                        note_id,
+                        calendar.as_deref(),
+                        &new_text,
+                    )
+                    .await?;
+                    tx.commit()
+                        .await
+                        .map_err(|e: sqlx::Error| ServerFnError::new(e.to_string()))?;
                 }
             }
             "caldav" => {

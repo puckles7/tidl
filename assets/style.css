@@ -6270,6 +6270,17 @@ html.dark .curve-band--upcoming {
     font-weight: 500;
 }
 
+.done-scope-origin {
+    flex: 0 0 auto;
+    font-size: 0.68rem;
+    text-transform: uppercase;
+    letter-spacing: 0.03em;
+    color: var(--text-muted);
+    background: color-mix(in srgb, var(--text-muted) 15%, transparent);
+    border-radius: 4px;
+    padding: 0.05rem 0.4rem;
+}
+
 .done-rule {
     display: inline-flex;
     align-items: center;

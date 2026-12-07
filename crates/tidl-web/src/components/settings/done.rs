@@ -15,6 +15,17 @@ use crate::api::{
 };
 use crate::util::format_server_fn_error;
 
+/// Human-readable origin for a Done scope, so the settings rows distinguish a
+/// markdown repository from a note collection (and a calendar).
+fn scope_origin_label(origin: &str) -> &'static str {
+    match origin {
+        "markdown" => "Markdown repo",
+        "note" => "Note collection",
+        "caldav" => "Calendar",
+        _ => "Source",
+    }
+}
+
 #[component]
 pub(super) fn DonePanel(on_close: impl Fn() + Send + Sync + 'static) -> impl IntoView {
     let on_close =
@@ -163,8 +174,10 @@ pub(super) fn DonePanel(on_close: impl Fn() + Send + Sync + 'static) -> impl Int
                     } else {
                         scope.label.clone()
                     };
+                    let origin_label = scope_origin_label(&scope.origin);
                     view! {
                         <li class="done-row">
+                            <span class="done-scope-origin">{origin_label}</span>
                             <span class="done-title">{label}</span>
                             <input
                                 class="form-input done-rule"
@@ -233,8 +246,10 @@ pub(super) fn DonePanel(on_close: impl Fn() + Send + Sync + 'static) -> impl Int
                                 }
                             })
                             .collect_view();
+                        let origin_label = scope_origin_label(&scope.origin);
                         view! {
                             <li class="done-row done-move-row">
+                                <span class="done-scope-origin">{origin_label}</span>
                                 <span class="done-title">{label}</span>
                                 <select
                                     class="form-input done-move-target"

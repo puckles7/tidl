@@ -374,15 +374,45 @@ fn find_restore_line(content: &str, preferred: usize, text: &str) -> Option<usiz
 }
 
 /// Restore `tag` onto the line at `idx` (appending it, or replacing an empty
-/// line with just the tag).
+/// line with just the tag). A line that already carries the tag is left alone.
 fn insert_tag_on_line(content: &str, idx: usize, tag: &str) -> String {
     let line = line_at(content, idx).unwrap_or("").trim_end();
+    if line.contains(tag) {
+        return content.to_string();
+    }
     let new_line = if line.trim().is_empty() {
         tag.to_string()
     } else {
         format!("{line} {tag}")
     };
     replace_or_drop_line(content, idx, Some(&new_line))
+}
+
+/// Insert `line` as a new 0-based line at `idx`, preserving the file's line
+/// endings. An `idx` past the end appends (keeping a trailing newline when the
+/// original content had one).
+fn insert_line_at(content: &str, idx: usize, line: &str) -> String {
+    let newline = newline_of(content);
+    let mut out = String::with_capacity(content.len() + line.len() + 1);
+    let mut inserted = false;
+    for (i, seg) in content.split_inclusive('\n').enumerate() {
+        if i == idx {
+            out.push_str(line);
+            out.push_str(newline);
+            inserted = true;
+        }
+        out.push_str(seg);
+    }
+    if !inserted {
+        if !out.is_empty() && !out.ends_with('\n') {
+            out.push_str(newline);
+        }
+        out.push_str(line);
+        if content.ends_with('\n') {
+            out.push_str(newline);
+        }
+    }
+    out
 }
 
 /// Remove the first line whose trimmed content equals `text`.
@@ -403,15 +433,21 @@ fn remove_line_containing(content: &str, needle: &str) -> Option<String> {
     Some(replace_or_drop_line(content, idx, None))
 }
 
-/// Restore a moved markdown item's active tag: back onto its old line when the
-/// stripped text can still be found, otherwise as a new line at the end.
-fn restore_markdown_content(content: &str, origin_ref: &OriginRef) -> String {
+/// Restore a moved item's active tag/token. Prefer the original line (or the
+/// same text if it moved), and fall back to inserting the original line back at
+/// its recorded position — so a file/note edited meanwhile still gets the item
+/// where it came from.
+fn restore_content(content: &str, origin_ref: &OriginRef) -> String {
     let preferred = origin_ref.line.saturating_sub(1);
     if let Some(idx) = find_restore_line(content, preferred, &origin_ref.text) {
-        insert_tag_on_line(content, idx, &origin_ref.active_tag)
-    } else {
-        append_line(content, &origin_ref.active_tag).0
+        return insert_tag_on_line(content, idx, &origin_ref.active_tag);
     }
+    let line = if origin_ref.text.trim().is_empty() {
+        origin_ref.active_tag.clone()
+    } else {
+        format!("{} {}", origin_ref.text.trim_end(), origin_ref.active_tag)
+    };
+    insert_line_at(content, preferred, &line)
 }
 
 // ── Moving ───────────────────────────────────────────────────────────────────
@@ -513,7 +549,7 @@ pub(crate) async fn move_markdown_item(
         rel_path: Some(rel_path.to_string()),
         note_id: None,
         line: line_idx + 1,
-        text: stripped.trim().to_string(),
+        text: stripped.clone(),
         active_tag,
     };
     record_move(
@@ -623,10 +659,34 @@ pub(crate) async fn move_note_item(
     )
     .await?;
 
+    // Update the note body and rebuild its inline-task events in one
+    // transaction. The moved token is now gone, and any later tokens may have
+    // shifted line numbers if the emptied line was dropped.
+    let mut tx = pool
+        .begin()
+        .await
+        .map_err(|e: sqlx::Error| ServerFnError::new(e.to_string()))?;
+    let calendar_name: Option<String> =
+        sqlx::query_scalar("SELECT calendar_name FROM notes WHERE id = ?")
+            .bind(note_id)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(|e: sqlx::Error| ServerFnError::new(e.to_string()))?;
     sqlx::query("UPDATE notes SET text = ?, updated_at = datetime('now') WHERE id = ?")
         .bind(&new_text)
         .bind(note_id)
-        .execute(pool)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e: sqlx::Error| ServerFnError::new(e.to_string()))?;
+    super::notes::sync_note_tokens(
+        &mut tx,
+        username,
+        note_id,
+        calendar_name.as_deref(),
+        &new_text,
+    )
+    .await?;
+    tx.commit()
         .await
         .map_err(|e: sqlx::Error| ServerFnError::new(e.to_string()))?;
 
@@ -636,7 +696,7 @@ pub(crate) async fn move_note_item(
         rel_path: None,
         note_id: Some(note_id),
         line,
-        text: stripped_line.trim().to_string(),
+        text: stripped_line.clone(),
         active_tag,
     };
     let done_key = format!(
@@ -796,7 +856,7 @@ pub(crate) async fn reopen_moved_item(
             let content = tokio::fs::read_to_string(base.join(&rel_path))
                 .await
                 .map_err(|e| ServerFnError::new(format!("Cannot read origin: {e}")))?;
-            let new_content = restore_markdown_content(&content, &origin_ref);
+            let new_content = restore_content(&content, &origin_ref);
             markdown_origin = Some((cfg, rel_path, new_content));
         }
         "note" => {
@@ -809,17 +869,35 @@ pub(crate) async fn reopen_moved_item(
                 .await
                 .map_err(|e: sqlx::Error| ServerFnError::new(e.to_string()))?;
             let text = text.ok_or_else(|| ServerFnError::new("Origin note no longer exists"))?;
-            let preferred = origin_ref.line.saturating_sub(1);
-            let new_text = if let Some(idx) = find_restore_line(&text, preferred, &origin_ref.text)
-            {
-                insert_tag_on_line(&text, idx, &origin_ref.active_tag)
-            } else {
-                append_line(&text, &origin_ref.active_tag).0
-            };
+            let new_text = restore_content(&text, &origin_ref);
+            // Update the body and rebuild its inline-task events in one
+            // transaction: without the re-sync the restored token has no
+            // `events` row, so its card checkbox can't complete it again.
+            let mut tx = pool
+                .begin()
+                .await
+                .map_err(|e: sqlx::Error| ServerFnError::new(e.to_string()))?;
+            let calendar_name: Option<String> =
+                sqlx::query_scalar("SELECT calendar_name FROM notes WHERE id = ?")
+                    .bind(note_id)
+                    .fetch_one(&mut *tx)
+                    .await
+                    .map_err(|e: sqlx::Error| ServerFnError::new(e.to_string()))?;
             sqlx::query("UPDATE notes SET text = ?, updated_at = datetime('now') WHERE id = ?")
                 .bind(&new_text)
                 .bind(note_id)
-                .execute(pool)
+                .execute(&mut *tx)
+                .await
+                .map_err(|e: sqlx::Error| ServerFnError::new(e.to_string()))?;
+            super::notes::sync_note_tokens(
+                &mut tx,
+                username,
+                note_id,
+                calendar_name.as_deref(),
+                &new_text,
+            )
+            .await?;
+            tx.commit()
                 .await
                 .map_err(|e: sqlx::Error| ServerFnError::new(e.to_string()))?;
         }
@@ -1005,6 +1083,49 @@ mod tests {
         assert_eq!(
             remove_line_containing(content, "#done/2026-12-01/p5/old").unwrap(),
             "# Done\n\n"
+        );
+    }
+
+    #[test]
+    fn restore_prefers_the_original_line_and_inserts_when_text_changed() {
+        let origin = OriginRef {
+            origin: "markdown".into(),
+            source_id: Some(1),
+            rel_path: Some("inbox.md".into()),
+            note_id: None,
+            line: 2,
+            text: "- Buy milk".into(),
+            active_tag: "#task/p5/buy-milk".into(),
+        };
+        // Unchanged: tag goes back onto the same line.
+        assert_eq!(
+            restore_content("a\n- Buy milk\nc\n", &origin),
+            "a\n- Buy milk #task/p5/buy-milk\nc\n"
+        );
+        // A line was inserted above: follow the text.
+        assert_eq!(
+            restore_content("new\na\n- Buy milk\nc\n", &origin),
+            "new\na\n- Buy milk #task/p5/buy-milk\nc\n"
+        );
+        // The original line was edited: re-insert the item at its old position.
+        assert_eq!(
+            restore_content("a\n- Buy oat milk\nc\n", &origin),
+            "a\n- Buy milk #task/p5/buy-milk\n- Buy oat milk\nc\n"
+        );
+        // The file shrank past the original line: append at the end.
+        assert_eq!(
+            restore_content("a\n", &origin),
+            "a\n- Buy milk #task/p5/buy-milk\n"
+        );
+        // A tag-only origin (empty stripped text) comes back as a tag line.
+        let tag_only = OriginRef {
+            text: String::new(),
+            active_tag: "#await/2026-12-31/renew".into(),
+            ..origin
+        };
+        assert_eq!(
+            restore_content("a\nb\n", &tag_only),
+            "a\n#await/2026-12-31/renew\nb\n"
         );
     }
 
@@ -1273,6 +1394,18 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(text, "Remember today #task/p50/buy-milk");
+
+        // The restored token must get its mirrored VTODO back, otherwise the
+        // note card's checkbox cannot complete it again.
+        let (uid, status): (String, String) =
+            sqlx::query_as("SELECT uid, status FROM events WHERE source = 'note' AND note_id = ?")
+                .bind(note_id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(uid, format!("note:{note_id}:1:0"));
+        assert_eq!(status, "NEEDS-ACTION");
+
         assert_eq!(
             tokio::fs::read_to_string(repo.join("Done.md"))
                 .await

@@ -1301,25 +1301,9 @@ pub async fn complete_todo_item(uid: String, completed: bool) -> Result<(), Serv
                             completed_date,
                         )
                         .await?;
-                        sqlx::query("DELETE FROM events WHERE uid = ? AND username = ?")
-                            .bind(&uid)
-                            .bind(&effective_username)
-                            .execute(&pool)
-                            .await
-                            .map_err(|e: sqlx::Error| ServerFnError::new(e.to_string()))?;
-                        if let Some(cal) = row
-                            .try_get::<Option<String>, _>("calendar")
-                            .unwrap_or_default()
-                        {
-                            bump_caldav_sync_token(
-                                &pool,
-                                &effective_username,
-                                &cal,
-                                &uid,
-                                "deleted",
-                            )
-                            .await;
-                        }
+                        // `move_note_item` re-syncs the note's inline events
+                        // (the moved token's VTODO is gone and later tokens
+                        // may have shifted lines).
                         return Ok(());
                     }
                 }
