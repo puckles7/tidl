@@ -1958,6 +1958,12 @@ html.dark .fs-list-item:not(:last-child) {
     cursor: ns-resize;
 }
 
+/* Multi-day timed events appear as day-clipped slices in the time grid (the
+   full span also shows in the all-day banner). Moving a slice would rewrite
+   the whole event to a single day, so it is click-to-edit only. */
+.week-event-multiday { cursor: pointer; }
+.week-event-multiday .week-event-resize-handle { display: none; }
+
 /* ── Event context menu ─────────────────────────────────────────────────── */
 
 .ctx-menu-backdrop {

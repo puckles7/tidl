@@ -29,6 +29,10 @@ documented in [`docs/releasing.md`](docs/releasing.md).
 
 ### Fixed
 
+- Timed events that run past midnight (e.g. 22:00–01:00) stay visible in the
+  day/week time grid as a clipped block on each day they cover, in addition to
+  their all-day-banner pill. Extending an event past midnight used to remove it
+  from the grid entirely. (#16)
 - Calendar event titles keep the time on the first line whenever it fits there,
   even after the event is made taller; it only moves to a second line when the
   title and time genuinely do not fit on one line. The time is now separated

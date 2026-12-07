@@ -3,11 +3,11 @@
 #[cfg(target_arch = "wasm32")]
 use super::date_helpers::perf_now;
 use super::date_helpers::{
-    add_days, dt_to_server, event_position_from, format_hm, format_hour_label, local_now_minutes,
-    mins_to_hhmm, month_label, parse_dt, short_time, snap15, snap30, to_input_dt, week_monday_of,
-    weekday_idx, weekday_of_first, MONTH_SHORT, WEEKDAY_SHORT,
+    add_days, dt_to_server, event_minutes_on_day, event_position_on_day, format_hm,
+    format_hour_label, local_now_minutes, mins_to_hhmm, month_label, parse_dt, short_time, snap15,
+    snap30, to_input_dt, week_monday_of, weekday_idx, weekday_of_first, MONTH_SHORT, WEEKDAY_SHORT,
 };
-use super::layout::{compute_allday_layout, compute_layout};
+use super::layout::{compute_allday_layout, compute_layout_for_day};
 use super::CalMode;
 use crate::api::{delete_event, update_event_times, Event};
 use crate::components::settings::UserPrefsCtx;
@@ -801,21 +801,22 @@ pub fn WeekGrid(
                             let result: Vec<Event> = events.get().into_iter()
                                 .filter(|e| {
                                     if e.all_day { return false; }
-                                    // Multi-day timed events go in the banner, not the time grid.
-                                    let start_date = &e.start[..10.min(e.start.len())];
-                                    let end_date   = &e.end  [..10.min(e.end  .len())];
-                                    if start_date != end_date { return false; }
+                                    // Timed events that intersect this day, including
+                                    // the visible slice of one running past midnight
+                                    // (which used to be excluded from the grid
+                                    // entirely, leaving it only in the banner).
+                                    let on_day = event_minutes_on_day(
+                                        &e.start, &e.end, (dy, dm, dd),
+                                    ).is_some();
                                     // Don't show in original column if dragged elsewhere.
                                     if let Some((uid, day)) = &drag_key {
                                         if uid == &e.id && *day != (dy,dm,dd) {
                                             return false;
                                         }
                                     }
-                                    // Show if: originally belongs here, OR dragged here.
-                                    let native = parse_dt(&e.start)
-                                        .is_some_and(|(ey,em,ed,_,_)| ey==dy&&em==dm&&ed==dd);
+                                    // Show if it belongs here, OR was dragged here.
                                     let dragged_here = dragged_uid.as_deref() == Some(&e.id);
-                                    native || dragged_here
+                                    on_day || dragged_here
                                 })
                                 .collect();
                             #[cfg(target_arch = "wasm32")]
@@ -838,7 +839,7 @@ pub fn WeekGrid(
                                         .then(a.end.cmp(&b.end))
                                         .then(a.id.cmp(&b.id))
                                 });
-                                let layout = compute_layout(&evs, hour_h.get());
+                                let layout = compute_layout_for_day(&evs, (dy, dm, dd), hour_h.get());
                                 let result = evs.into_iter().zip(layout)
                                     .map(|(e, (sl, sw))| (e.id.clone(), sl, sw))
                                     .collect();
@@ -868,6 +869,7 @@ pub fn WeekGrid(
                             let uid_time   = uid.clone();
                             let uid_move   = uid.clone();
                             let uid_resize = uid.clone();
+                            let uid_click  = uid.clone();
 
                             // Reactive event data — updates when the server refetches.
                             let ev = Signal::derive(move || {
@@ -878,6 +880,19 @@ pub fn WeekGrid(
                                 #[cfg(target_arch = "wasm32")]
                                 leptos::logging::log!("[perf] ev-lookup: {:.2}ms (scanned {} events)", perf_now() - t0, all.len());
                                 result
+                            });
+
+                            // A timed event crossing midnight is shown as a clipped
+                            // slice in each day column (and as a banner pill). Its
+                            // slice can't be dragged or resized — that would rewrite
+                            // the whole event to a single day — so it stays a plain
+                            // click-to-edit block.
+                            let is_multiday = Signal::derive(move || {
+                                ev.get().is_some_and(|e| {
+                                    let s = &e.start[..10.min(e.start.len())];
+                                    let t = &e.end[..10.min(e.end.len())];
+                                    s != t
+                                })
                             });
 
                             // Reactive slot position — updates when layout changes
@@ -934,12 +949,23 @@ pub fn WeekGrid(
                                 let (start, end) = ev.get()
                                     .map(|e| (e.start, e.end))
                                     .unwrap_or_default();
-                                event_position_from(&start, &end)
+                                event_position_on_day(&start, &end, (dy, dm, dd))
                             };
 
                             view! {
                                 <div
-                                    class=move || if is_dragging() {"week-event week-event-dragging"} else {"week-event"}
+                                    class=move || {
+                                        let base = if is_dragging() {
+                                            "week-event week-event-dragging"
+                                        } else {
+                                            "week-event"
+                                        };
+                                        if is_multiday.get() {
+                                            format!("{base} week-event-multiday")
+                                        } else {
+                                            base.to_string()
+                                        }
+                                    }
                                     data-event-uid=uid.clone()
                                     style=move || {
                                         let (top,ht) = live_pos();
@@ -978,7 +1004,14 @@ pub fn WeekGrid(
                                             )
                                         }
                                     }
-                                    on:click=|ev: leptos::web_sys::MouseEvent| ev.stop_propagation()
+                                    on:click=move |ev: leptos::web_sys::MouseEvent| {
+                                        ev.stop_propagation();
+                                        // Multi-day slices don't start a drag, so open
+                                        // their editor from the ordinary click instead.
+                                        if is_multiday.get_untracked() {
+                                            edit_event_id.set(Some(uid_click.clone()));
+                                        }
+                                    }
                                     on:contextmenu=move |ev: leptos::web_sys::MouseEvent| {
                                         ev.prevent_default();
                                         ev.stop_propagation();
@@ -987,6 +1020,10 @@ pub fn WeekGrid(
                                     }
                                     on:pointerdown=move |ev: leptos::web_sys::PointerEvent| {
                                         ev.stop_propagation();
+                                        // A multi-day slice is click-to-edit only; leaving
+                                        // the default action intact guarantees the click
+                                        // that opens its editor still fires.
+                                        if is_multiday.get_untracked() { return; }
                                         ev.prevent_default();
                                         let current = events.get()
                                             .into_iter().find(|x| x.id == uid_move);
@@ -1029,6 +1066,7 @@ pub fn WeekGrid(
                                         on:pointerdown=move |ev: leptos::web_sys::PointerEvent| {
                                             ev.stop_propagation();
                                             ev.prevent_default();
+                                            if is_multiday.get_untracked() { return; }
                                             let current = events.get()
                                                 .into_iter().find(|x| x.id == uid_resize);
                                             let (osh,osm,oeh,oem) = current.as_ref()

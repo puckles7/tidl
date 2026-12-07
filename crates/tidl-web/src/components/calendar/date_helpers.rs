@@ -346,6 +346,55 @@ pub fn event_position_from(start: &str, end: &str) -> (f64, f64) {
     (start_m / 1440.0 * 100.0, (end_m - start_m) / 1440.0 * 100.0)
 }
 
+/// Minutes within a single calendar day covered by a timed event, for the
+/// week/day time grid. A same-day event returns its own start/end; an event
+/// running past midnight is clipped to 00:00–24:00 for each day it touches, so
+/// a `22:00 → 01:00` event yields `(1320, 1440)` on its start day and
+/// `(0, 60)` on the next one. Returns `None` when the event doesn't intersect
+/// `day` at all (including an end exactly at that day's midnight, since DTEND
+/// is exclusive).
+pub fn event_minutes_on_day(start: &str, end: &str, day: (i32, u32, u32)) -> Option<(i32, i32)> {
+    let (sy, smo, sd, sh, smi) = parse_dt(start)?;
+    let (ey, emo, ed, eh, emi) = parse_dt(end)?;
+    let day_jdn = ymd_to_jdn(day.0, day.1, day.2);
+    let start_jdn = ymd_to_jdn(sy, smo, sd);
+    let end_jdn = ymd_to_jdn(ey, emo, ed);
+    if day_jdn < start_jdn || day_jdn > end_jdn {
+        return None;
+    }
+
+    let start_m = if day_jdn == start_jdn {
+        (sh * 60 + smi) as i32
+    } else {
+        0
+    };
+    let mut end_m = if day_jdn == end_jdn {
+        (eh * 60 + emi) as i32
+    } else {
+        1440
+    };
+    // A same-day zero-length event still gets the grid's usual 15-minute
+    // minimum so it stays clickable; a multi-day event that merely ends at
+    // 00:00 produces no segment on the new day.
+    if start_jdn == end_jdn {
+        end_m = end_m.max(start_m + 15).min(1440);
+    }
+    if end_m <= start_m {
+        return None;
+    }
+    Some((start_m, end_m))
+}
+
+/// Vertical extent `(top_pct, height_pct)` for the part of a timed event that
+/// falls on `day` in the week/day time grid, falling back to
+/// [`event_position_from`] when the event can't be parsed.
+pub fn event_position_on_day(start: &str, end: &str, day: (i32, u32, u32)) -> (f64, f64) {
+    match event_minutes_on_day(start, end, day) {
+        Some((s, e)) => (s as f64 / 1440.0 * 100.0, (e - s) as f64 / 1440.0 * 100.0),
+        None => event_position_from(start, end),
+    }
+}
+
 pub fn short_time(s: &str, fmt: &str) -> String {
     parse_dt(s)
         .map(|(_, _, _, h, m)| format_hm(h, m, fmt))
@@ -817,6 +866,66 @@ mod tests {
         let (top, height) = event_position_from("bad", "also-bad");
         assert!((top - 0.0).abs() < 0.01);
         assert!(height > 0.0);
+    }
+
+    #[test]
+    fn event_minutes_on_day_clips_overnight_event() {
+        // 22:00 → 01:00 next day: 22:00–24:00 on the start day, 00:00–01:00
+        // on the next.
+        assert_eq!(
+            event_minutes_on_day("2026-05-29 22:00", "2026-05-30 01:00", (2026, 5, 29)),
+            Some((22 * 60, 1440))
+        );
+        assert_eq!(
+            event_minutes_on_day("2026-05-29 22:00", "2026-05-30 01:00", (2026, 5, 30)),
+            Some((0, 60))
+        );
+        assert_eq!(
+            event_minutes_on_day("2026-05-29 22:00", "2026-05-30 01:00", (2026, 5, 31)),
+            None
+        );
+    }
+
+    #[test]
+    fn event_minutes_on_day_keeps_intermediate_days_whole() {
+        assert_eq!(
+            event_minutes_on_day("2026-05-28 09:00", "2026-05-31 17:00", (2026, 5, 30)),
+            Some((0, 1440))
+        );
+    }
+
+    #[test]
+    fn event_minutes_on_day_skips_midnight_end() {
+        // Ends exactly at the next day's 00:00 — DTEND is exclusive, so no
+        // zero-height slice on the new day.
+        assert_eq!(
+            event_minutes_on_day("2026-05-29 22:00", "2026-05-30 00:00", (2026, 5, 30)),
+            None
+        );
+        assert_eq!(
+            event_minutes_on_day("2026-05-29 22:00", "2026-05-30 00:00", (2026, 5, 29)),
+            Some((22 * 60, 1440))
+        );
+    }
+
+    #[test]
+    fn event_minutes_on_day_same_day_minimum() {
+        assert_eq!(
+            event_minutes_on_day("2026-05-29 09:00", "2026-05-29 09:00", (2026, 5, 29)),
+            Some((9 * 60, 9 * 60 + 15))
+        );
+    }
+
+    #[test]
+    fn event_position_on_day_clips_to_each_day() {
+        let (top, height) =
+            event_position_on_day("2026-05-29 22:00", "2026-05-30 01:00", (2026, 5, 29));
+        assert!((top - 22.0 / 24.0 * 100.0).abs() < 0.01);
+        assert!((height - 2.0 / 24.0 * 100.0).abs() < 0.01);
+        let (top, height) =
+            event_position_on_day("2026-05-29 22:00", "2026-05-30 01:00", (2026, 5, 30));
+        assert!((top - 0.0).abs() < 0.01);
+        assert!((height - 1.0 / 24.0 * 100.0).abs() < 0.01);
     }
 
     // ── parse_date ───────────────────────────────────────────────────────────

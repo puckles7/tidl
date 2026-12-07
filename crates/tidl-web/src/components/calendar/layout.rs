@@ -1,6 +1,8 @@
 //! Event layout algorithms — all-day banner placement and timed-event overlap.
 
-use super::date_helpers::{days_in_month, parse_dt, weekday_of_first, ymd_to_jdn};
+use super::date_helpers::{
+    days_in_month, event_minutes_on_day, parse_dt, weekday_of_first, ymd_to_jdn,
+};
 use crate::api::Event;
 
 pub struct AllDaySlot {
@@ -141,8 +143,9 @@ const INDENT_STEP_PCT: f64 = 6.0;
 /// indent step is reduced for very deep stacks to honour it.
 const MIN_LEVEL_WIDTH_PCT: f64 = 35.0;
 
-/// For each timed event in `events` (already filtered to one day), return
-/// `(left_pct, width_pct)` — the horizontal slot within the column.
+/// For each timed event in `events` (already filtered to those touching the
+/// day), return `(left_pct, width_pct)` — the horizontal slot within the
+/// column.
 ///
 /// Modelled on the iPhone calendar: events that start at (nearly) the same time
 /// share the width side by side, but an event that starts far enough below an
@@ -155,26 +158,47 @@ const MIN_LEVEL_WIDTH_PCT: f64 = 35.0;
 /// `px_per_hour` is the current grid scale (CSS `--hour-h`). It is used only to
 /// turn the fixed pixel height of a title line into a start-time threshold, so
 /// the "same time → side by side" rule holds at every zoom level.
-pub fn compute_layout(events: &[Event], px_per_hour: f64) -> Vec<(f64, f64)> {
-    let n = events.len();
+///
+/// Each event is clipped to the portion visible on `day` (see
+/// [`event_minutes_on_day`]), so a timed event running past midnight is placed
+/// in every day column it crosses instead of vanishing from the time grid.
+pub fn compute_layout_for_day(
+    events: &[Event],
+    day: (i32, u32, u32),
+    px_per_hour: f64,
+) -> Vec<(f64, f64)> {
+    let spans: Vec<(i32, i32)> = events
+        .iter()
+        .map(|e| {
+            event_minutes_on_day(&e.start, &e.end, day).unwrap_or_else(|| event_minutes_default(e))
+        })
+        .collect();
+    compute_layout_spans(&spans, px_per_hour)
+}
+
+/// Whole-event `(start_minute, end_minute)` span for a same-day timed event.
+fn event_minutes_default(e: &Event) -> (i32, i32) {
+    let (_, _, _, sh, sm) = parse_dt(&e.start).unwrap_or((0, 0, 0, 0, 0));
+    let (_, _, _, eh, em) = parse_dt(&e.end).unwrap_or((0, 0, 0, 1, 0));
+    let start = sh as i32 * 60 + sm as i32;
+    let end = (eh as i32 * 60 + em as i32).max(start + 15);
+    (start, end)
+}
+
+fn compute_layout_spans(spans: &[(i32, i32)], px_per_hour: f64) -> Vec<(f64, f64)> {
+    let n = spans.len();
     if n == 0 {
         return vec![];
     }
 
-    let s_m = |e: &Event| -> i32 {
-        let (_, _, _, h, m) = parse_dt(&e.start).unwrap_or((0, 0, 0, 0, 0));
-        h as i32 * 60 + m as i32
-    };
-    let e_m = |e: &Event| -> i32 {
-        let (_, _, _, h, m) = parse_dt(&e.end).unwrap_or((0, 0, 0, 1, 0));
-        (h as i32 * 60 + m as i32).max(s_m(e) + 15)
-    };
+    let s_m = |i: usize| -> i32 { spans[i].0 };
+    let e_m = |i: usize| -> i32 { spans[i].1 };
 
     let mut order: Vec<usize> = (0..n).collect();
     order.sort_by(|&a, &b| {
-        s_m(&events[a])
-            .cmp(&s_m(&events[b]))
-            .then(e_m(&events[a]).cmp(&e_m(&events[b])))
+        s_m(a)
+            .cmp(&s_m(b))
+            .then(e_m(a).cmp(&e_m(b)))
             .then(a.cmp(&b))
     });
 
@@ -193,8 +217,8 @@ pub fn compute_layout(events: &[Event], px_per_hour: f64) -> Vec<(f64, f64)> {
     }
     let mut groups: Vec<Group> = Vec::new();
     for &i in &order {
-        let start = s_m(&events[i]);
-        let end = e_m(&events[i]);
+        let start = s_m(i);
+        let end = e_m(i);
         if let Some(g) = groups.last_mut() {
             let gap_px = (start - g.first_start) as f64 / 60.0 * px_per_hour.max(0.0);
             // Still overlapping something underneath (so there is a block to
@@ -218,7 +242,7 @@ pub fn compute_layout(events: &[Event], px_per_hour: f64) -> Vec<(f64, f64)> {
     // width again once everything above them has ended).
     let mut levels: Vec<usize> = vec![0; groups.len()];
     for gi in 0..groups.len() {
-        let start = s_m(&events[groups[gi].members[0]]);
+        let start = s_m(groups[gi].members[0]);
         let mut deepest: Option<usize> = None;
         for pj in 0..gi {
             if groups[pj].max_end > start {
@@ -659,6 +683,12 @@ mod tests {
         (a - b).abs() < 1e-6
     }
 
+    /// Same-day layout shorthand — every event in these tests falls on
+    /// 2025-04-15, so the day-clipped layout matches a whole-event one.
+    fn compute_layout(events: &[Event], px_per_hour: f64) -> Vec<(f64, f64)> {
+        compute_layout_for_day(events, (2025, 4, 15), px_per_hour)
+    }
+
     #[test]
     fn single_timed_event_takes_full_width() {
         let ev = make_event("2025-04-15 09:00", "2025-04-15 10:00", false);
@@ -841,6 +871,27 @@ mod tests {
             );
             assert!(left + width <= 100.0 + 1e-6);
         }
+    }
+
+    // ── compute_layout_for_day (multi-day slice placement) ──────────────────
+
+    #[test]
+    fn multiday_tail_does_not_overlap_morning_event_on_end_day() {
+        let overnight = make_event("2025-04-15 22:00", "2025-04-16 01:00", false);
+        let morning = make_event("2025-04-16 09:00", "2025-04-16 10:00", false);
+        let slots = compute_layout_for_day(&[overnight, morning], (2025, 4, 16), 60.0);
+        // The overnight slice ends at 01:00, well before 09:00 → both full width.
+        assert!(slots
+            .iter()
+            .all(|&(l, w)| approx(l, 0.0) && approx(w, 100.0)));
+    }
+
+    #[test]
+    fn multiday_middle_day_is_full_column() {
+        let ev = make_event("2025-04-14 09:00", "2025-04-17 17:00", false);
+        let slots = compute_layout_for_day(&[ev], (2025, 4, 15), 60.0);
+        assert_eq!(slots.len(), 1);
+        assert!(approx(slots[0].0, 0.0) && approx(slots[0].1, 100.0));
     }
 
     #[test]
