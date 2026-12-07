@@ -31,8 +31,20 @@ documented in [`docs/releasing.md`](docs/releasing.md).
 
 - Calendar event titles keep the time on the first line whenever it fits there,
   even after the event is made taller; it only moves to a second line when the
-  title and time genuinely do not fit on one line. Nested overlapping events now
-  also account for a wrapped time line, so they never paint over it. (#4)
+  title and time genuinely do not fit on one line. The time is now separated
+  from the title by an explicit margin instead of relying on flex `gap`, so it
+  never runs straight into the title. (#4)
+- Overlapping events no longer ratchet into a wall of ~14px slivers. The
+  side-by-side/nest split is now anchored to a group's earliest start and
+  decided from a fixed one-line title height; feeding each card's measured
+  (possibly wrapped) text height back into the layout used to pull more events
+  into the same narrow group, making every card narrower still until a reload
+  cleared it. (#2, #4)
+- Hovering a calendar event no longer lifts it above an event nested over it, so
+  the nested event stays put instead of vanishing under the pointer. Hover only
+  brightens the card; a click edits whichever event is actually under the
+  cursor. A press also stays a click (no drag preview or stacking change) until
+  the pointer moves past the drag threshold. (#2)
 - Git-backed markdown sources recover from a rejected push on their own. tidl
   now fetches the remote before pushing and rebases any commits stranded by an
   earlier rejection (or by an edit made in another clone) onto the remote tip,

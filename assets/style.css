@@ -1191,7 +1191,13 @@ html.dark .fs-list-item:not(:last-child) {
         color-mix(in srgb, var(--primary-color) 22%, var(--surface));
     color: var(--text);
     border-radius: 0 0.25rem 0.25rem 0;
-    padding: 0.1rem 0.35rem 0.125rem calc(0.35rem + 3px);
+    /* Horizontal padding lives on .week-event-content, not here: an
+       absolutely-positioned border-box element can never become narrower than
+       its own padding, so a very narrow side-by-side slot would be clamped up
+       to the padding width and spill over into the next day's column (where
+       later-painted events hid it until hover). With padding on the inner
+       wrapper the block itself can shrink to its slot. */
+    padding: 0.1rem 0 0.125rem 0;
     overflow: hidden;
     font-size: 0.75rem;
     cursor: pointer;
@@ -1208,30 +1214,36 @@ html.dark .fs-list-item:not(:last-child) {
     container-name: week-event;
 }
 
+/* Hover only brightens the block. It must not change stacking: a nested event
+   legitimately paints over the block it nests into, and lifting the hovered
+   event above it made that nested event vanish until the pointer moved away.
+   Which event a click edits is decided by the normal paint order, so the view
+   stays put while you move across overlapping events. */
 .week-event:hover {
     filter: brightness(1.06);
-    z-index: 2;
 }
 
 /* Wraps the title + time line; the resize handle overlays this rather than
-   sharing flex space */
+   sharing flex space. Horizontal padding lives here so the outer block can
+   shrink to a very narrow slot (see .week-event). */
 .week-event-content {
     flex: 1 1 auto;
     min-height: 0;
     overflow: hidden;
+    padding: 0 0.35rem 0 calc(0.35rem + 3px);
+    box-sizing: border-box;
 }
 
 /* Title and time share a line whenever they fit. If the combined text is wider
    than the block, the time drops onto a second line instead of being
    ellipsized away. This is deliberately independent of block height: making an
    event taller must not push the time down while it still fits beside the
-   title. (Whether a wrapped time exists is measured back into the overlap
-   layout, so a nested event clears the whole two-line text band.) */
+   title. (Whether the text wraps is width-driven, not height-driven; see the
+   container query below.) */
 .week-event-summary {
     display: flex;
     flex-wrap: wrap;
     align-items: baseline;
-    column-gap: 0.3em;
     overflow: hidden;
     line-height: 1.3;
 }
@@ -1250,9 +1262,12 @@ html.dark .fs-list-item:not(:last-child) {
 }
 
 /* Time is one unbreakable chunk after the title: it trails the title when both
-   fit on the first line, otherwise it starts the second flex line. */
+   fit on the first line, otherwise it starts the second flex line. The gap is
+   a margin rather than `column-gap` so the separation is guaranteed even in
+   browsers/older flex implementations that ignore flex gap. */
 .week-event-time {
     flex: 0 0 auto;
+    margin-left: 0.4em;
     font-size: 0.7rem;
     line-height: 1.3;
     opacity: 0.85;
@@ -1263,6 +1278,15 @@ html.dark .fs-list-item:not(:last-child) {
    and let the title ellipsize, instead of clipping half of a wrapped line. */
 @container week-event (max-height: 33px) {
     .week-event-summary { flex-wrap: nowrap; }
+}
+
+/* In a very narrow slot, tighten the text inset to the rail so a few characters
+   (and the time, the most useful part) still show instead of a bare strip. */
+@container week-event (max-width: 52px) {
+    .week-event-content {
+        padding-left: calc(3px + 0.15rem);
+        padding-right: 0.15rem;
+    }
 }
 
 /* ── All-day banner ─────────────────────────────────────────────────────── */
@@ -1912,7 +1936,9 @@ html.dark .fs-list-item:not(:last-child) {
     cursor: grab;
     user-select: none;
 }
-.week-event:active,
+/* Only an actual drag (past the click threshold) lifts the block. `:active`
+   used to do this on every press, which briefly popped a clicked nested event
+   over the one resting on top of it. */
 .week-event-dragging {
     cursor: grabbing;
     opacity: 0.85;
